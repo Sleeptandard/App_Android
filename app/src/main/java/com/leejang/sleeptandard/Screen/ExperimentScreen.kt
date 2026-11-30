@@ -383,7 +383,7 @@ private fun ConnectionSection(
     SectionCard("BLE 연결") {
         StatusLine("상태", when {
             bleState.isNotificationReady -> "연결됨"
-            bleState.isReconnecting -> "재연결 중"
+            bleState.isReconnecting -> "자동 재연결 대기 중"
             bleState.isScanning -> "검색 중"
             bleState.isConnected || bleState.isConnecting -> "연결 중"
             else -> "대기"

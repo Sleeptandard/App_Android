@@ -398,6 +398,10 @@ class PotchBleForegroundService : Service() {
             ACTION_REMOVE_REGISTERED_DEVICE -> {
                 registerDeviceWhenReady = false
                 clearRegisteredPotch()
+                if (bleManager?.state?.value?.isReconnecting == true) {
+                    markSessionRunning(false)
+                    stopPotchReceivingAndSave()
+                }
                 bleManager?.reportRegisteredDeviceRemoved()
 
                 stopServiceIfIdle()
@@ -445,7 +449,11 @@ class PotchBleForegroundService : Service() {
                  * "이전에는 수신 중이었다"고 보고 다시 Potch 수신을 시작한다.
                  */
                 if (isSessionRunning()) {
-                    startPotchReceiving()
+                    val hasRegisteredDevice = !getRegisteredPotchAddress().isNullOrBlank()
+                    startPotchReceiving(
+                        useRegisteredDevice = hasRegisteredDevice,
+                        autoConnectRegisteredDevice = hasRegisteredDevice
+                    )
                     Log.w(TAG, "session_running=true. Restarting Potch receiving.")
                     dataLogger?.logDebug(TAG, "session_running=true. Restarting Potch receiving.", "W")
                 }else {
@@ -597,6 +605,7 @@ class PotchBleForegroundService : Service() {
                     val address = state.deviceAddress
                     if (!address.isNullOrBlank()) {
                         saveRegisteredPotch(address, state.deviceName)
+                        manager.markTargetRegistered(address)
                         registerDeviceWhenReady = false
                     }
                 }
@@ -606,7 +615,7 @@ class PotchBleForegroundService : Service() {
                     state.isNotificationReady && state.v640SensorMode == PotchV640SensorMode.READY_IDLE ->
                         "Potch 연결됨 · 센서 대기 중"
                     state.isNotificationReady -> "Potch 연결됨 · 데이터 수신 중"
-                    state.isReconnecting -> "Potch 재연결 시도 중"
+                    state.isReconnecting -> "Potch 자동 재연결 대기 중"
                     state.isScanning -> "Potch 검색 중"
                     state.isConnecting || state.isConnected -> "Potch 연결 중"
                     else -> "Potch 대기 중"
@@ -695,7 +704,8 @@ class PotchBleForegroundService : Service() {
      */
     private fun startPotchReceiving(
         useRegisteredDevice: Boolean = false,
-        forceDeviceDiscovery: Boolean = false
+        forceDeviceDiscovery: Boolean = false,
+        autoConnectRegisteredDevice: Boolean = false
     ) {
         Log.i(TAG, "startPotchReceiving() called")
 
@@ -727,8 +737,17 @@ class PotchBleForegroundService : Service() {
             if (!registeredAddress.isNullOrBlank()) {
                 val registeredName = getSharedPreferences("potch_service", MODE_PRIVATE)
                     .getString("registered_potch_name", null)
-                val started = bleManager?.connectToAddress(registeredAddress, registeredName) ?: false
+                val started = bleManager?.connectToAddress(
+                    registeredAddress,
+                    registeredName,
+                    autoConnect = autoConnectRegisteredDevice
+                ) ?: false
                 if (started) return
+                if (autoConnectRegisteredDevice) {
+                    markSessionRunning(false)
+                    stopServiceIfIdle()
+                    return
+                }
                 clearRegisteredPotch()
             }
             bleManager?.startDeviceDiscovery()

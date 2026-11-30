@@ -248,7 +248,7 @@ fun PotchScreen(
                 .clip(RoundedCornerShape(30.dp))
                 .background(SkyBlue)
                 .clickable {
-                    if (isPotchConnected) {
+                    if (isPotchConnected || bleState.isReconnecting) {
                         potchViewModel.disconnect()
                     } else {
                         showConnectionSheet = true
@@ -270,7 +270,11 @@ fun PotchScreen(
             contentAlignment = Alignment.Center
         ) {
             Text(
-                text = if (isPotchConnected) "연결 해제" else "연결하기",
+                text = when {
+                    bleState.isReconnecting -> "재연결 취소"
+                    isPotchConnected -> "연결 해제"
+                    else -> "연결하기"
+                },
                 style = MaterialTheme.typography.bodyMedium.copy(
                     fontSize = 16.sp,
                     color = Key
