@@ -11,6 +11,7 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -30,6 +31,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import androidx.core.content.edit
 import java.util.UUID
@@ -189,6 +193,7 @@ class PotchBleForegroundService : Service() {
      * - 대용량 파일 저장 같은 작업은 별도로 Dispatchers.IO로 넘긴다.
      */
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val alarmPrefs by lazy { AlarmPreferences(this) }
 
     /**
      * Potch 수신 데이터를 CSV 파일로 저장하는 객체.
@@ -206,7 +211,7 @@ class PotchBleForegroundService : Service() {
     private var dataProcessor: PotchDataProcessor? = null
 
     /** 안정점수, 안정 episode, 개인 기준선 생명주기를 관리한다. */
-    private var stabilityCalculator: PotchStabilityCalculator? = null
+    private var stabilityCalculator: PotchStabilitySessions? = null
 
     /**
      * 실제 BLE 스캔, 연결, GATT, notify 구독, 재연결을 담당하는 객체.
@@ -267,6 +272,7 @@ class PotchBleForegroundService : Service() {
         when (intent?.action) {
             ACTION_SYNC_ALARM_LOGGING -> {
                 syncAlarmLogging()
+                bleManager?.setV640SensorMode(desiredV640SensorMode())
                 stopServiceIfIdle()
             }
             ACTION_FINISH_POST_ALARM_LOGGING -> {
@@ -282,7 +288,10 @@ class PotchBleForegroundService : Service() {
                     if (disconnect) {
                         markSessionRunning(false)
                         stopPotchReceivingAndSave()
-                    } else stopServiceIfIdle()
+                    } else {
+                        bleManager?.setV640SensorMode(desiredV640SensorMode())
+                        stopServiceIfIdle()
+                    }
                 }
             }
             ACTION_UPDATE_MICRO_BPF -> {
@@ -333,7 +342,7 @@ class PotchBleForegroundService : Service() {
                     dataLogger?.logDebug(
                         TAG,
                         "ACTION_WRITE_COMMAND bytes=${payload.size}, " +
-                                "withoutResponse=$withoutResponse, started=$started",
+                                "requestedWithoutResponse=$withoutResponse, started=$started",
                         if (started) "I" else "E"
                     )
                 }
@@ -352,6 +361,7 @@ class PotchBleForegroundService : Service() {
             }
 
             ACTION_START_HOME_CONNECTION -> {
+                if (bleManager?.hasConnectionAttempt == true) return START_STICKY
                 isStoppingService = false
                 registerDeviceWhenReady = false
                 markSessionRunning(true)
@@ -359,6 +369,7 @@ class PotchBleForegroundService : Service() {
             }
 
             ACTION_START_DEVICE_DISCOVERY -> {
+                if (bleManager?.hasConnectionAttempt == true) return START_STICKY
                 isStoppingService = false
                 registerDeviceWhenReady = false
                 markSessionRunning(true)
@@ -387,6 +398,10 @@ class PotchBleForegroundService : Service() {
             ACTION_REMOVE_REGISTERED_DEVICE -> {
                 registerDeviceWhenReady = false
                 clearRegisteredPotch()
+                if (bleManager?.state?.value?.isReconnecting == true) {
+                    markSessionRunning(false)
+                    stopPotchReceivingAndSave()
+                }
                 bleManager?.reportRegisteredDeviceRemoved()
 
                 stopServiceIfIdle()
@@ -434,7 +449,11 @@ class PotchBleForegroundService : Service() {
                  * "이전에는 수신 중이었다"고 보고 다시 Potch 수신을 시작한다.
                  */
                 if (isSessionRunning()) {
-                    startPotchReceiving()
+                    val hasRegisteredDevice = !getRegisteredPotchAddress().isNullOrBlank()
+                    startPotchReceiving(
+                        useRegisteredDevice = hasRegisteredDevice,
+                        autoConnectRegisteredDevice = hasRegisteredDevice
+                    )
                     Log.w(TAG, "session_running=true. Restarting Potch receiving.")
                     dataLogger?.logDebug(TAG, "session_running=true. Restarting Potch receiving.", "W")
                 }else {
@@ -483,13 +502,7 @@ class PotchBleForegroundService : Service() {
         val logger = PotchDataLogger(applicationContext)
 
         // 안정 episode 후보와 개인 기준선을 앱 내부 SQLite에 저장한다.
-        val stableCandidateTable = StableCandidateTable(applicationContext)
-        val personalBaselineTable = PersonalBaselineTable(applicationContext)
-        val stability = PotchStabilityCalculator(
-            stableCandidateTable = stableCandidateTable,
-            personalBaselineTable = personalBaselineTable,
-            dataLogger = logger
-        )
+        val stability = PotchStabilitySessions(applicationContext, logger)
 
         // BLE raw byte를 SensorData로 파싱하고 안정점수 계산기로 전달한다.
         val processor = PotchDataProcessor(
@@ -514,7 +527,25 @@ class PotchBleForegroundService : Service() {
         dataProcessor = processor
         stabilityCalculator = stability
         bleManager = manager
+        serviceScope.launch(Dispatchers.Default) {
+            var nextTick = SystemClock.elapsedRealtime() + 1_000L
+            while (isActive) {
+                delay((nextTick - SystemClock.elapsedRealtime()).coerceAtLeast(1L))
+                processor.processV640Tick()
+                val now = SystemClock.elapsedRealtime()
+                nextTick += 1_000L
+                if (nextTick <= now) nextTick = now + 1_000L
+            }
+        }
         syncAlarmLogging()
+        manager.setV640SensorMode(desiredV640SensorMode())
+        serviceScope.launch {
+            combine(
+                PotchServiceStateHolder.readyStreamingAllowed,
+                alarmPrefs.observeAlarmSet(),
+                ::desiredV640SensorMode
+            ).collect(manager::setV640SensorMode)
+        }
         AlarmLogSessionStore(this).load().filter { it.phase == AlarmLogPhase.POST_ALARM }
             .forEach { PotchPostAlarmStopReceiver.arm(this, it) }
 
@@ -574,16 +605,19 @@ class PotchBleForegroundService : Service() {
                     val address = state.deviceAddress
                     if (!address.isNullOrBlank()) {
                         saveRegisteredPotch(address, state.deviceName)
+                        manager.markTargetRegistered(address)
                         registerDeviceWhenReady = false
                     }
                 }
 
                 // BLE 상태에 따라 foreground notification 문구 변경
                 val text = when {
-                    state.isConnected -> "Potch 연결됨 · 데이터 수신 중"
-                    state.isReconnecting -> "Potch 재연결 시도 중"
+                    state.isNotificationReady && state.v640SensorMode == PotchV640SensorMode.READY_IDLE ->
+                        "Potch 연결됨 · 센서 대기 중"
+                    state.isNotificationReady -> "Potch 연결됨 · 데이터 수신 중"
+                    state.isReconnecting -> "Potch 자동 재연결 대기 중"
                     state.isScanning -> "Potch 검색 중"
-                    state.isConnecting -> "Potch 연결 중"
+                    state.isConnecting || state.isConnected -> "Potch 연결 중"
                     else -> "Potch 대기 중"
                 }
 
@@ -670,7 +704,8 @@ class PotchBleForegroundService : Service() {
      */
     private fun startPotchReceiving(
         useRegisteredDevice: Boolean = false,
-        forceDeviceDiscovery: Boolean = false
+        forceDeviceDiscovery: Boolean = false,
+        autoConnectRegisteredDevice: Boolean = false
     ) {
         Log.i(TAG, "startPotchReceiving() called")
 
@@ -700,8 +735,19 @@ class PotchBleForegroundService : Service() {
         } else if (useRegisteredDevice) {
             val registeredAddress = getRegisteredPotchAddress()
             if (!registeredAddress.isNullOrBlank()) {
-                val started = bleManager?.connectToAddress(registeredAddress) ?: false
+                val registeredName = getSharedPreferences("potch_service", MODE_PRIVATE)
+                    .getString("registered_potch_name", null)
+                val started = bleManager?.connectToAddress(
+                    registeredAddress,
+                    registeredName,
+                    autoConnect = autoConnectRegisteredDevice
+                ) ?: false
                 if (started) return
+                if (autoConnectRegisteredDevice) {
+                    markSessionRunning(false)
+                    stopServiceIfIdle()
+                    return
+                }
                 clearRegisteredPotch()
             }
             bleManager?.startDeviceDiscovery()
@@ -729,6 +775,16 @@ class PotchBleForegroundService : Service() {
         isStoppingService = false
         updateNotification("Potch 연결 종료 · 알람 기록 대기")
         stopServiceIfIdle()
+    }
+
+    private fun desiredV640SensorMode(
+        allowReadyStreaming: Boolean = PotchServiceStateHolder.readyStreamingAllowed.value,
+        alarmSet: Boolean = alarmPrefs.isAlarmSet()
+    ): PotchV640SensorMode {
+        // Allow measurement before the server session is available and during the post-alarm recording tail.
+        val now = System.currentTimeMillis()
+        val measuringSleep = alarmSet || AlarmLogSessionStore(this).load().any { it.recordsRaw(now) }
+        return PotchV640SensorMode.target(allowReadyStreaming, measuringSleep)
     }
 
     private fun syncAlarmLogging() {

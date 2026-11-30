@@ -32,6 +32,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -51,6 +52,7 @@ import com.leejang.sleeptandard.Potch.BaselineLifecycleState
 import com.leejang.sleeptandard.Potch.BaselineMetricType
 import com.leejang.sleeptandard.Potch.HeartRateGraphData
 import com.leejang.sleeptandard.Potch.HeartRatePeakPolarity
+import com.leejang.sleeptandard.Potch.HeartRateSource
 import com.leejang.sleeptandard.Potch.InternalPotchLogFile
 import com.leejang.sleeptandard.Potch.MetricCalculationState
 import com.leejang.sleeptandard.Potch.MetricCalculationStatus
@@ -58,10 +60,12 @@ import com.leejang.sleeptandard.Potch.MetricEvidence
 import com.leejang.sleeptandard.Potch.PpgRespirationGraphData
 import com.leejang.sleeptandard.Potch.PotchBleState
 import com.leejang.sleeptandard.Potch.PotchBleViewModel
+import com.leejang.sleeptandard.Potch.PotchV640Packet
 import com.leejang.sleeptandard.Potch.SensorData
 import com.leejang.sleeptandard.Potch.SleepStagePotch
 import com.leejang.sleeptandard.Potch.StabilityEpisodePhase
 import com.leejang.sleeptandard.Potch.StabilityState
+import com.leejang.sleeptandard.Potch.V640Waveforms
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -71,7 +75,8 @@ import kotlin.math.sqrt
 
 @Composable
 fun ExperimentScreen(
-    viewModel: PotchBleViewModel = viewModel()
+    viewModel: PotchBleViewModel = viewModel(),
+    goPotchConnectionScreen: () -> Unit = {}
 ) {
     val bleState by viewModel.bleState.collectAsState()
     val processorState by viewModel.processorState.collectAsState()
@@ -79,9 +84,23 @@ fun ExperimentScreen(
     val lastExportMessage by viewModel.lastExportMessage.collectAsState()
 
     val selectedLogNames = remember { mutableStateListOf<String>() }
-    val greenSamples = remember { mutableStateListOf<Int>() }
+    var connectionRequested by rememberSaveable { mutableStateOf(false) }
+
+    LaunchedEffect(connectionRequested, bleState.isDeviceSelectionRequired, bleState.isNotificationReady) {
+        if (connectionRequested && bleState.isDeviceSelectionRequired) {
+            connectionRequested = false
+            goPotchConnectionScreen()
+        } else if (bleState.isNotificationReady) {
+            connectionRequested = false
+        }
+    }
 
     val sensorData = processorState.lastParsedData
+    val electricalPacket = processorState.latestV640Ecg
+    val showV640 = electricalPacket != null || processorState.v640Frame != null ||
+        sensorData?.v640Optical?.isNotEmpty() == true ||
+        (bleState.isConnected && PotchV640Packet.matchesDeviceName(bleState.deviceName))
+    val greenSamples = remember(showV640) { mutableStateListOf<Int>() }
     val arousalState = processorState.arousalState
     val stabilityState = processorState.stabilityState
 
@@ -130,18 +149,22 @@ fun ExperimentScreen(
     // ──────────────────────────────────────────────────────────────
 
 
-    LaunchedEffect(sensorData?.timestamp, sensorData?.sequenceEnd) {
-        val samples = sensorData?.ppgData?.let(::decodeGreenPpg) ?: IntArray(0)
+    LaunchedEffect(sensorData, showV640) {
+        if (sensorData == null) {
+            greenSamples.clear()
+            return@LaunchedEffect
+        }
+        val samples = if (showV640) {
+            sensorData.v640Optical.flatMap { it.green.asList() }
+        } else {
+            decodeGreenPpg(sensorData.ppgData).asList()
+        }
         if (samples.isNotEmpty()) {
-            greenSamples.addAll(samples.toList())
+            greenSamples.addAll(samples)
             while (greenSamples.size > GREEN_GRAPH_MAX_SAMPLES) {
                 greenSamples.removeAt(0)
             }
         }
-    }
-
-    LaunchedEffect(processorState.parsedSuperFrameCount) {
-        if (processorState.parsedSuperFrameCount == 0) greenSamples.clear()
     }
 
     LaunchedEffect(Unit) {
@@ -233,20 +256,27 @@ fun ExperimentScreen(
         }
 
         Text(
-            text = "Potch510 Experiment",
+            text = if (showV640) "Potch V640 Experiment" else "Potch510 Experiment",
             color = Color.White,
             fontSize = 25.sp,
             fontWeight = FontWeight.Bold
         )
         Text(
-            text = "Green PPG 128 Hz · 6축 IMU 64 Hz · 142 B × 8 Burst",
+            text = if (showV640) {
+                "ECG · 호흡 250 Hz · 3채널 PPG 128 Hz · IMU 64 Hz"
+            } else {
+                "Green PPG 128 Hz · 6축 IMU 64 Hz · 142 B × 8 Burst"
+            },
             color = Color(0xFFA9B5C7),
             fontSize = 13.sp
         )
 
         ConnectionSection(
             bleState = bleState,
-            onConnect = viewModel::startScan,
+            onConnect = {
+                connectionRequested = true
+                viewModel.startRegisteredConnection()
+            },
             onDisconnect = viewModel::stopReconnectAndSaveLog,
             onRemoveRegisteredPotch = viewModel::removeRegisteredPotch,
             onReset = viewModel::resetProcessor
@@ -256,12 +286,20 @@ fun ExperimentScreen(
             sensorData = sensorData,
             heartRateBpm = processorState.heartRateBpm,
             heartRateFresh = processorState.heartRateFresh,
-            movementSummary = sensorData?.imuData?.let(::calculateImuSummary),
+            heartRateSourceLabel = if (showV640) {
+                when (processorState.heartRateDiagnostics.source) {
+                    HeartRateSource.ECG -> "ECG"
+                    HeartRateSource.GREEN -> "PPG 보조"
+                    HeartRateSource.NONE -> null
+                }
+            } else null,
+            movementSummary = sensorData?.imuData?.let { calculateImuSummary(it, showV640) },
             greenMax = processorState.lastGreenMax
         )
 
         PacketSection(
             sensorData = sensorData,
+            showV640 = showV640,
             parsedBurstCount = processorState.parsedSuperFrameCount,
             totalPacketCount = processorState.totalMiniPackets,
             validPacketCount = processorState.validMiniPackets,
@@ -278,8 +316,27 @@ fun ExperimentScreen(
             samples = greenSamples
         )
 
-        HeartRateGraphCard(processorState.heartRateGraphData)
-        RespirationGraphCard(arousalState.ppgRespirationGraphData)
+        if (showV640) {
+            val waveforms = processorState.v640Waveforms
+            val leadOff = electricalPacket?.leadOff == true
+            V640WaveformCard(
+                title = "ECG 전처리",
+                filter = "CH2 · QRS 대역 5–25 Hz",
+                samples = waveforms.ecg,
+                sampleRate = V640Waveforms.ECG_RATE_HZ,
+                leadOff = leadOff
+            )
+            V640WaveformCard(
+                title = "임피던스 호흡 전처리",
+                filter = "CH1 · 호흡 대역 0.08–0.45 Hz",
+                samples = waveforms.respiration,
+                sampleRate = V640Waveforms.RESPIRATION_RATE_HZ,
+                leadOff = leadOff
+            )
+        } else {
+            HeartRateGraphCard(processorState.heartRateGraphData)
+            RespirationGraphCard(arousalState.ppgRespirationGraphData)
+        }
 
         MetricStatusCard(
             title = "심박 계산 상태",
@@ -287,7 +344,8 @@ fun ExperimentScreen(
             details = buildString {
                 append("bpm=${processorState.heartRateBpm ?: "--"}")
                 append(" · quality=${formatNullable(processorState.heartRateQuality, 3)}")
-                append(" · window=${"%.1f".format(processorState.heartRateDiagnostics.windowSeconds)}/12.0 sec")
+                val observed = "%.1f".format(processorState.heartRateDiagnostics.windowSeconds)
+                append(if (showV640) " · 최근 ECG 수신 ${observed}초" else " · window=$observed/12.0 sec")
                 append(" (${processorState.heartRateDiagnostics.windowSampleCount} samples)")
                 append(" · age=${processorState.heartRateAgeMillis?.let { "$it ms" } ?: "--"}")
             }
@@ -295,7 +353,7 @@ fun ExperimentScreen(
 
         ArousalSection(arousalState)
         StabilitySection(stabilityState)
-        PersonalBaselineSection(stabilityState)
+        PersonalBaselineSection(stabilityState, showV640)
 
 
         LogFileSection(
@@ -324,9 +382,10 @@ private fun ConnectionSection(
 ) {
     SectionCard("BLE 연결") {
         StatusLine("상태", when {
-            bleState.isConnected -> "연결됨"
-            bleState.isReconnecting -> "재연결 중"
+            bleState.isNotificationReady -> "연결됨"
+            bleState.isReconnecting -> "자동 재연결 대기 중"
             bleState.isScanning -> "검색 중"
+            bleState.isConnected || bleState.isConnecting -> "연결 중"
             else -> "대기"
         })
         StatusLine("기기", bleState.deviceName ?: "--")
@@ -347,7 +406,10 @@ private fun ConnectionSection(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            ActionButton("연결", onConnect, Modifier.weight(1f))
+            ActionButton(
+                "연결", onConnect, Modifier.weight(1f),
+                enabled = !bleState.isConnected && !bleState.isConnecting && !bleState.isScanning && !bleState.isReconnecting
+            )
             ActionButton("종료·저장", onDisconnect, Modifier.weight(1f))
         }
         Row(
@@ -369,6 +431,7 @@ private fun SensorSummarySection(
     sensorData: SensorData?,
     heartRateBpm: Int?,
     heartRateFresh: Boolean,
+    heartRateSourceLabel: String?,
     movementSummary: ImuSummary?,
     greenMax: Double
 ) {
@@ -384,7 +447,10 @@ private fun SensorSummarySection(
             ValueTile("체온", temperature?.let { "%.2f°C".format(it) } ?: "--", Modifier.weight(1f))
             ValueTile(
                 "심박",
-                heartRateBpm?.let { "$it bpm${if (heartRateFresh) "" else " · held"}" } ?: "--",
+                heartRateBpm?.let {
+                    val detail = heartRateSourceLabel ?: "held".takeUnless { heartRateFresh }
+                    "$it bpm${detail?.let { " · $it" }.orEmpty()}"
+                } ?: "--",
                 Modifier.weight(1f)
             )
         }
@@ -412,6 +478,7 @@ private fun SensorSummarySection(
 @Composable
 private fun PacketSection(
     sensorData: SensorData?,
+    showV640: Boolean,
     parsedBurstCount: Int,
     totalPacketCount: Int,
     validPacketCount: Int,
@@ -424,7 +491,10 @@ private fun PacketSection(
     SectionCard("패킷 / Burst") {
         StatusLine(
             "최근 Burst",
-            sensorData?.let { "seq ${it.sequenceStart}~${it.sequenceEnd} · ${it.packetCount}/8 packets" } ?: "--"
+            sensorData?.takeIf { it.packetCount > 0 }?.let {
+                val count = if (showV640) "${it.packetCount} PPG/IMU" else "${it.packetCount}/8"
+                "seq ${it.sequenceStart}~${it.sequenceEnd} · $count packets"
+            } ?: "--"
         )
         StatusLine("MCU timestamp", sensorData?.timestamp?.let { "$it ms" } ?: "--")
         StatusLine("완료 Burst", parsedBurstCount.toString())
@@ -433,6 +503,35 @@ private fun PacketSection(
         StatusLine("시퀀스 오류", "$sequenceErrorCount · 추정 유실 $estimatedLostCount")
         StatusLine("연속성 초기화", continuityBreakCount.toString())
         StatusLine("Processor", lastLog)
+    }
+}
+
+@Composable
+private fun V640WaveformCard(
+    title: String,
+    filter: String,
+    samples: List<Double>,
+    sampleRate: Int,
+    leadOff: Boolean
+) {
+    SectionCard(title) {
+        Text("$filter · $sampleRate Hz", color = Color(0xFFA9B5C7), fontSize = 12.sp)
+        if (leadOff || samples.size < 2) {
+            Text(
+                if (leadOff) "전극이 떨어져 있습니다" else "Active 신호 수집 대기 중",
+                color = Color(0xFFA9B5C7),
+                fontSize = 12.sp
+            )
+        } else {
+            SignalCanvas(
+                samples = samples,
+                detected = emptyList(),
+                accepted = emptyList(),
+                rejected = emptyList(),
+                modifier = Modifier.fillMaxWidth().height(220.dp)
+            )
+            StatusLine("표시 구간", "%.1f초".format(samples.size.toDouble() / sampleRate))
+        }
     }
 }
 
@@ -728,10 +827,14 @@ private fun StabilitySection(state: StabilityState) {
 }
 
 @Composable
-private fun PersonalBaselineSection(state: StabilityState) {
+private fun PersonalBaselineSection(state: StabilityState, showV640: Boolean) {
     SectionCard("현재 사용 중인 개인 안정값") {
         Text(
-            text = "수면 세션 시작 시 고정된 기준선입니다. 같은 세션 중 새 episode가 생겨도 종료 전에는 변경되지 않습니다.",
+            text = if (showV640) {
+                "V640의 ECG·임피던스 호흡으로 학습한 기준선을 세션 동안 사용합니다."
+            } else {
+                "Potch510 기준선을 세션 동안 사용합니다."
+            },
             color = Color(0xFFA9B5C7),
             fontSize = 11.sp
         )
@@ -1051,15 +1154,17 @@ private data class ImuSummary(
     val label: String
 )
 
-private fun calculateImuSummary(data: ByteArray): ImuSummary? {
+private fun calculateImuSummary(data: ByteArray, isV640: Boolean): ImuSummary? {
+    val sampleBytes = if (isV640) PotchV640Packet.IMU_SAMPLE_BYTES else 12
+    val lsbPerG = if (isV640) PotchV640Packet.IMU_LSB_PER_G else ACCEL_LSB_PER_G
     val samples = mutableListOf<Triple<Double, Double, Double>>()
     var offset = 0
-    while (offset + 11 < data.size) {
-        val x = readInt16(data, offset) / ACCEL_LSB_PER_G
-        val y = readInt16(data, offset + 2) / ACCEL_LSB_PER_G
-        val z = readInt16(data, offset + 4) / ACCEL_LSB_PER_G
+    while (offset + sampleBytes <= data.size) {
+        val x = readInt16(data, offset) / lsbPerG
+        val y = readInt16(data, offset + 2) / lsbPerG
+        val z = readInt16(data, offset + 4) / lsbPerG
         samples += Triple(x, y, z)
-        offset += 12
+        offset += sampleBytes
     }
     if (samples.isEmpty()) return null
     val magnitudes = samples.map { (x, y, z) -> sqrt(x * x + y * y + z * z) }

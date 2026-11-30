@@ -1,5 +1,6 @@
 package com.leejang.sleeptandard.Potch
 
+import android.os.SystemClock
 import android.util.Log
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -48,7 +49,8 @@ enum class HeartRatePeakPolarity {
 
 enum class HeartRateSource {
     NONE,
-    GREEN
+    GREEN,
+    ECG
 }
 
 data class HeartRateDiagnostics(
@@ -351,12 +353,16 @@ data class DataProcessorState(
     val lastGreenMax: Double = 0.0,
     val int2EventReceived: Boolean = false,
     val arousalState: ArousalState = ArousalState(),
-    val stabilityState: StabilityState = StabilityState()
+    val stabilityState: StabilityState = StabilityState(),
+    val latestV640Ecg: PotchV640Packet.Electrical? = null,
+    val v640Frame: V640DpFrame? = null,
+    val v640Waveforms: V640Waveforms = V640Waveforms()
 )
 class PotchDataProcessor(
     private val dataLogger: PotchDataLogger? = null,
     private val arousalCalculator: PotchArousalCalculator = PotchArousalCalculator(),
-    private val stabilityCalculator: PotchStabilityCalculator? = null
+    private val stabilityCalculator: PotchStabilitySessions? = null,
+    private val elapsedRealtime: () -> Long = SystemClock::elapsedRealtime
 ) {
     private data class ParsedPacket(
         val sequence: Int,
@@ -449,6 +455,12 @@ class PotchDataProcessor(
 
     private val _state = MutableStateFlow(DataProcessorState())
     val state: StateFlow<DataProcessorState> = _state
+    private val v640Assembler = V640ChunkAssembler()
+    private val v640Processor = V640DataProcessor()
+    private var v640Hardware = false
+    private var v640StartMillis: Long? = null
+    private var v640LastOptical: PotchV640Packet.Optical? = null
+    private var v640EcgContinuity = 0
 
     private val burstPackets = ArrayList<ParsedPacket>(PACKETS_PER_BURST)
     private val greenPpgBuffer = ArrayDeque<Int>()
@@ -489,6 +501,16 @@ class PotchDataProcessor(
     fun processIncomingData(data: ByteArray) {
         val receivedAtMillis = System.currentTimeMillis()
         _state.update { it.copy(totalMiniPackets = it.totalMiniPackets + 1) }
+
+        val v640Size = PotchV640Packet.expectedSize(data)
+        if (v640Size != null && (v640Hardware || data.size != PACKET_SIZE || v640Size != 190)) {
+            processV640Packet(data, v640Size, receivedAtMillis)
+            return
+        }
+        if (v640Hardware) {
+            registerPacketError("HEADER", "Invalid V640 packet header")
+            return
+        }
 
         if (data.size != PACKET_SIZE) {
             val message = "Length Drop: expected $PACKET_SIZE, got ${data.size}"
@@ -570,6 +592,9 @@ class PotchDataProcessor(
 
     @Synchronized
     fun reset() {
+        resetV640Stream()
+        v640Hardware = false
+        v640LastOptical = null
         burstPackets.clear()
         greenPpgBuffer.clear()
         heartRateSamplePositionBuffer.clear()
@@ -592,6 +617,240 @@ class PotchDataProcessor(
         _state.value = DataProcessorState(
             analysisSegmentId = analysisSegmentId
         )
+    }
+
+    private fun resetV640Stream() {
+        v640Assembler.reset()
+        v640Processor.reset()
+        v640StartMillis = null
+        v640EcgContinuity = 0
+    }
+
+    @Synchronized
+    internal fun setV640Hardware() {
+        v640Hardware = true
+    }
+
+    private fun processV640Packet(data: ByteArray, size: Int, receivedAtMillis: Long) {
+        if (data.size != size) {
+            registerPacketError("LENGTH", "V640 length drop: expected=$size actual=${data.size}")
+            return
+        }
+        val crcOffset = size - 2
+        if (readUInt16(data, crcOffset) != crc16CcittFalse(data, 0, crcOffset)) {
+            registerPacketError("CRC", "V640 CRC drop", readUInt16(data, 2), crc = true)
+            return
+        }
+        val packet = PotchV640Packet.decode(data)
+        if (!v640Hardware && expectedSequence != null) {
+            expectedSequence = null
+            breakContinuity("V640 sensor stream started")
+        }
+        v640Hardware = true
+        if (packet is PotchV640Packet.Optical) v640LastOptical = packet
+        if (!packet.active && v640StartMillis != null) {
+            resetV640Stream()
+            breakContinuity("V640 Active stream ended")
+            _state.update {
+                it.copy(
+                    lastParsedData = null,
+                    latestV640Ecg = null,
+                    v640Frame = null,
+                    v640Waveforms = V640Waveforms(),
+                    heartRateBpm = null,
+                    heartRateQuality = null,
+                    heartRateFresh = false,
+                    heartRateAgeMillis = null,
+                    heartRateDiagnostics = HeartRateDiagnostics(message = "V640 ECG: Ready mode"),
+                    heartRateCalculationStatus = MetricCalculationStatus(),
+                    arousalState = arousalCalculator.currentState(),
+                    stabilityState = stabilityCalculator?.currentState() ?: StabilityState()
+                )
+            }
+        }
+        if (packet.active) {
+            dataLogger?.logV640RawPacket(receivedAtMillis, data)
+            val uptime = elapsedRealtime()
+            val start = v640StartMillis ?: uptime.also { v640StartMillis = it }
+            val gap = v640Assembler.append(packet, (uptime - start) / 1000.0)
+            if (gap != null) {
+                val stream = if (packet is PotchV640Packet.Electrical) "ECG" else "PPG/IMU"
+                registerPacketError("SEQUENCE", "V640 $stream seq drop: expected=${gap.expected} actual=${packet.sequence}", packet.sequence)
+                _state.update {
+                    it.copy(
+                        missingSequenceErrors = it.missingSequenceErrors + 1,
+                        estimatedLostPacketCount = it.estimatedLostPacketCount + gap.missing
+                    )
+                }
+            }
+        }
+
+        _state.update {
+            it.copy(
+                lastParsedData = if (packet is PotchV640Packet.Optical && !packet.active) {
+                    v640SensorData(listOf(packet), 0)
+                } else {
+                    it.lastParsedData
+                },
+                latestV640Ecg = (packet as? PotchV640Packet.Electrical) ?: it.latestV640Ecg,
+                lastGreenMax = if (packet is PotchV640Packet.Optical && !packet.active) {
+                    packet.green.max().toDouble()
+                } else {
+                    it.lastGreenMax
+                },
+                validMiniPackets = it.validMiniPackets + 1,
+                lastFragCounter = packet.sequence,
+                expectedFragCounter = (packet.sequence + 1) and 0xFFFF,
+                lastLog = "Valid V640 packet seq=${packet.sequence}"
+            )
+        }
+    }
+
+    private fun v640SensorData(optical: List<PotchV640Packet.Optical>, timestamp: Long): SensorData {
+        val imuData = ByteArray(optical.sumOf { it.imu.size })
+        var imuOffset = 0
+        for (packet in optical) {
+            packet.imu.copyInto(imuData, imuOffset)
+            imuOffset += packet.imu.size
+        }
+        return SensorData(
+            timestamp = timestamp,
+            sequenceStart = optical.firstOrNull()?.sequence ?: 0,
+            sequenceEnd = optical.lastOrNull()?.sequence ?: 0,
+            packetCount = optical.size,
+            ntcRaw = 0,
+            batteryRaw = v640LastOptical?.batteryAdc ?: 0,
+            ppgData = ByteArray(0),
+            imuData = imuData,
+            v640Optical = optical
+        )
+    }
+
+    @Synchronized
+    internal fun processV640Tick() {
+        if (v640StartMillis == null) return
+        val chunk = v640Assembler.drain() ?: return
+        val frame = v640Processor.step(chunk)
+        val continuity = v640Processor.ecg.continuity
+        val continuityChanged = continuity != v640EcgContinuity
+        if (continuityChanged) {
+            v640EcgContinuity = continuity
+            if (!chunk.leadOff || _state.value.v640Frame?.leadOffFlag != 1.0) {
+                val reason = if (chunk.leadOff) "V640 ECG lead-off" else "V640 ECG discontinuity"
+                arousalCalculator.onHeartRateDiscontinuity(reason)
+                _state.update {
+                    it.copy(continuityBreakCount = it.continuityBreakCount + 1, lastContinuityBreakReason = reason)
+                }
+            }
+        }
+
+        val ecgAvailable = !chunk.leadOff && !chunk.ecgDiscontinuity && chunk.ecg.isNotEmpty()
+        val beats = if (ecgAvailable) v640Processor.ecg.intervals.filter {
+            it.continuity == continuity && it.time >= chunk.end - 30.0
+        } else emptyList()
+        val currentHr = V640Hrv.windows(beats, chunk.end).hr10
+        val intervals = beats.map {
+            val position = it.time * 250.0
+            IbiInterval(it.millis / 1000.0, position.toLong(), analysisSegmentId, position)
+        }
+        val estimate = if (currentHr.isFinite()) {
+            HeartRateEstimate(
+                bpm = currentHr.roundToInt(),
+                ibiIntervals = intervals,
+                peakCount = intervals.size + 1,
+                intervalCount = intervals.size,
+                averageIntervalSec = intervals.map { it.intervalSec }.average(),
+                qualityScore = frame.sqiEcg,
+                source = HeartRateSource.ECG,
+                sourceLog = "ADS1292R CH2 ECG"
+            )
+        } else null
+        val diagnosticState = when {
+            chunk.leadOff -> HeartRateProcessingState.NO_CONTACT
+            chunk.ecgDiscontinuity -> HeartRateProcessingState.PACKET_LOSS
+            estimate != null -> HeartRateProcessingState.VALID
+            else -> HeartRateProcessingState.COLLECTING
+        }
+        val status = MetricCalculationStatus(
+            state = when (diagnosticState) {
+                HeartRateProcessingState.VALID -> MetricCalculationState.VALID
+                HeartRateProcessingState.COLLECTING -> MetricCalculationState.COLLECTING
+                else -> MetricCalculationState.REJECTED
+            },
+            message = "V640 ECG: ${diagnosticState.name}"
+        )
+        val displayBpm = frame.hr10s.takeIf { it.isFinite() }?.roundToInt()
+        val now = System.currentTimeMillis()
+        val counters = _state.value
+        val diagnostics = HeartRateDiagnostics(
+            processingState = diagnosticState,
+            message = status.message,
+            analysisSegmentId = analysisSegmentId,
+            windowSampleCount = chunk.ecg.size,
+            windowSeconds = chunk.ecg.size / 250.0,
+            detectedPeakCount = estimate?.peakCount ?: 0,
+            rawIbiCount = beats.size,
+            validIbiCount = intervals.size,
+            acceptedIntervalRatio = frame.sqiEcg,
+            physiologicalIntervalRatio = estimate?.physiologicalIntervalRatio,
+            qualityScore = frame.sqiEcg,
+            calculatedBpm = estimate?.bpm,
+            displayedBpm = displayBpm,
+            heartRateFresh = estimate != null,
+            source = when (frame.hrSource) {
+                1.0 -> HeartRateSource.ECG
+                2.0 -> HeartRateSource.GREEN
+                else -> HeartRateSource.NONE
+            },
+            sourceLog = when (frame.hrSource) {
+                1.0 -> "ADS1292R CH2 ECG"
+                2.0 -> "Green PPG fallback"
+                else -> null
+            },
+            crcErrorCount = counters.crcErrorCount,
+            sequenceLossCount = counters.missingSequenceErrors,
+            estimatedLostPacketCount = counters.estimatedLostPacketCount
+        )
+        val sensor = v640SensorData(
+            chunk.optical,
+            chunk.optical.lastOrNull()?.timestamp ?: counters.latestV640Ecg?.timestamp ?: 0L
+        )
+        val baselineSource = PotchBaselineSource.ECG_RESP
+        stabilityCalculator?.activeBaselinesSnapshot(baselineSource)?.let(arousalCalculator::updatePersonalBaselines)
+        val respiration = v640Processor.respiration
+        val arousal = arousalCalculator.processV640Burst(
+            sensor, estimate, status, analysisSegmentId,
+            V640RespirationInput(
+                elapsed = chunk.end,
+                rr = frame.respRr60s.takeIf { ecgAvailable && frame.sqiResp > 0.0 && it.isFinite() },
+                quality = frame.sqiResp,
+                intervals = if (ecgAvailable) respiration.intervals.filter { it.continuity == respiration.continuity } else emptyList()
+            )
+        )
+        val stability = stabilityCalculator?.processFrame(
+            baselineSource,
+            StabilityFrameInput(
+                now, sensor.timestamp, arousal, diagnostics, analysisSegmentId, counters.continuityBreakCount,
+                counters.crcErrorCount, counters.missingSequenceErrors, counters.estimatedLostPacketCount
+            )
+        ) ?: StabilityState()
+        _state.update {
+            it.copy(
+                lastParsedData = sensor,
+                heartRateBpm = displayBpm,
+                heartRateQuality = if (frame.hrSource == 2.0) frame.ppgHrQuality else estimate?.qualityScore,
+                heartRateFresh = estimate != null,
+                heartRateDiagnostics = diagnostics,
+                heartRateCalculationStatus = status,
+                parsedSuperFrameCount = it.parsedSuperFrameCount + 1,
+                lastGreenMax = chunk.green.maxOrNull() ?: 0.0,
+                v640Frame = frame,
+                v640Waveforms = v640Processor.waveforms(),
+                arousalState = arousal,
+                stabilityState = stability,
+                lastLog = "V640 DP frame @ ${frame.elapsedS}s"
+            )
+        }
     }
 
     private fun appendToBurst(packet: ParsedPacket) {
@@ -830,7 +1089,8 @@ class PotchDataProcessor(
             diagnostics = diagnostics
         )
 
-        stabilityCalculator?.activeBaselinesSnapshot()?.let { baselines ->
+        val baselineSource = PotchBaselineSource.PPG
+        stabilityCalculator?.activeBaselinesSnapshot(baselineSource)?.let { baselines ->
             arousalCalculator.updatePersonalBaselines(baselines)
         }
 
@@ -842,6 +1102,7 @@ class PotchDataProcessor(
                 analysisSegmentId = analysisSegmentId
             )
         val stabilityState = stabilityCalculator?.processFrame(
+            baselineSource,
             StabilityFrameInput(
                 phoneTimeMillis = now,
                 sensorTimestamp = sensorData.timestamp,

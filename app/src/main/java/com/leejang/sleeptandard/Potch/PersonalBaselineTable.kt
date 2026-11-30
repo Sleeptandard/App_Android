@@ -48,8 +48,8 @@ data class PersonalBaselineRecord(
 }
 
 /** 개인 기준선 테이블 접근 객체. */
-class PersonalBaselineTable(context: Context) {
-    private val helper = PotchStabilityDatabaseProvider.get(context)
+class PersonalBaselineTable(context: Context, source: PotchBaselineSource = PotchBaselineSource.PPG) {
+    private val helper = PotchStabilityDatabaseProvider.get(context, source)
 
     @Synchronized
     fun loadAll(algorithmVersion: Int): Map<BaselineMetricType, PersonalBaselineRecord> {

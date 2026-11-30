@@ -731,7 +731,7 @@ class PotchStabilityCalculator(
             diagnostics.processingState == HeartRateProcessingState.NO_CONTACT ||
             diagnostics.processingState == HeartRateProcessingState.SIGNAL_SATURATED
         ) {
-            return "PPG 센서 접촉/포화 이상"
+            return "센서 접촉/포화 이상"
         }
 
         if (input.analysisSegmentId < 0L) return "유효하지 않은 analysis segment"

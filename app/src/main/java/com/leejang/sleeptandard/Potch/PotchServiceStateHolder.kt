@@ -10,6 +10,13 @@ object PotchServiceStateHolder {
     private val _processorState = MutableStateFlow(DataProcessorState())
     val processorState: StateFlow<DataProcessorState> = _processorState
 
+    private val _readyStreamingAllowed = MutableStateFlow(false)
+    internal val readyStreamingAllowed: StateFlow<Boolean> = _readyStreamingAllowed
+
+    internal fun setReadyStreamingAllowed(allowed: Boolean) {
+        _readyStreamingAllowed.value = allowed
+    }
+
     /** 가장 최근 수면 단계 추론 결과 */
     private val _sleepStage = MutableStateFlow(SleepStagePotch.UNKNOWN)
     val sleepStage: StateFlow<SleepStagePotch> = _sleepStage

@@ -1,10 +1,15 @@
 package com.leejang.sleeptandard.Prefs
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.media.RingtoneManager
 import android.util.Log
 import com.leejang.sleeptandard.ClassFile.Alarm
 import androidx.core.content.edit
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 
 class AlarmPreferences(private val context: Context) {
 
@@ -19,9 +24,9 @@ class AlarmPreferences(private val context: Context) {
     }
 
     fun saveAlarm(alarm: Alarm, triggerTimeMillis: Long? = null) {
-        val before = prefs.getBoolean("hasAlarm", false)
+        val before = isAlarmSet()
         prefs.edit {
-            putBoolean("hasAlarm", true)
+            putBoolean(KEY_HAS_ALARM, true)
                 .putInt("hour", alarm.hour)
                 .putInt("minute", alarm.minute)
                 .putBoolean("isAm", alarm.isAm)
@@ -34,7 +39,7 @@ class AlarmPreferences(private val context: Context) {
         }
         Log.i(
             WTF_TAG,
-            "AlarmPreferences.saveAlarm: hasAlarm $before -> ${prefs.getBoolean("hasAlarm", false)}, " +
+            "AlarmPreferences.saveAlarm: hasAlarm $before -> ${isAlarmSet()}, " +
                 "alarmId=${alarm.id}, time=${alarm.hour}:${alarm.minute}, " +
                 "isAm=${alarm.isAm}, triggerTimeMillis=$triggerTimeMillis"
         )
@@ -72,10 +77,10 @@ class AlarmPreferences(private val context: Context) {
     fun isAlarmRinging(): Boolean = prefs.getBoolean(KEY_ALARM_RINGING, false)
 
     fun clearAlarm(){
-        val before = prefs.getBoolean("hasAlarm", false)
+        val before = isAlarmSet()
         Log.i(WTF_TAG, "AlarmPreferences.clearAlarm 시작: hasAlarm=$before")
         prefs.edit {
-            putBoolean("hasAlarm", false)
+            putBoolean(KEY_HAS_ALARM, false)
                 .putBoolean(KEY_ALARM_RINGING, false)
                 .putInt("hour", 8)
                 .putInt("minute", 30)
@@ -84,7 +89,7 @@ class AlarmPreferences(private val context: Context) {
         }
         Log.i(
             WTF_TAG,
-            "AlarmPreferences.clearAlarm 완료: hasAlarm=${prefs.getBoolean("hasAlarm", false)}, " +
+            "AlarmPreferences.clearAlarm 완료: hasAlarm=${isAlarmSet()}, " +
                 "triggerTimeMillis=${getScheduledTriggerTimeMillis()}"
         )
     }
@@ -99,8 +104,17 @@ class AlarmPreferences(private val context: Context) {
      */
 
     fun isAlarmSet(): Boolean {
-        return prefs.getBoolean("hasAlarm", false)
+        return prefs.getBoolean(KEY_HAS_ALARM, false)
     }
+
+    internal fun observeAlarmSet(): Flow<Boolean> = callbackFlow {
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key == KEY_HAS_ALARM || key == null) trySend(isAlarmSet())
+        }
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+        trySend(isAlarmSet())
+        awaitClose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+    }.distinctUntilChanged()
     /** * 기상 윈도우 튜토리얼 노출 여부를 가져옵니다.
      * 기본값은 true로 설정하여 처음에는 무조건 보이게 합니다.
      */
@@ -120,6 +134,7 @@ class AlarmPreferences(private val context: Context) {
 
     companion object {
         private const val KEY_TRIGGER_TIME_MILLIS = "triggerTimeMillis"
+        private const val KEY_HAS_ALARM = "hasAlarm"
         private const val KEY_ALARM_RINGING = "alarmRinging"
         private const val WTF_TAG = "WTF"
     }

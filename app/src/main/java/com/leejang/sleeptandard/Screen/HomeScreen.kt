@@ -149,7 +149,7 @@ fun HomeScreen(
             if (bluetoothEnabled) {
                 showBluetoothOffMessage = false
                 homeConnectionRequested = true
-                potchViewModel.startHomeConnection()
+                potchViewModel.startRegisteredConnection()
             } else {
                 showBluetoothOffMessage = true
                 homeConnectionRequested = false
@@ -487,7 +487,7 @@ fun HomeScreen(
 
                             if (missingPermissions.isEmpty()) {
                                 homeConnectionRequested = true
-                                potchViewModel.startHomeConnection()
+                                potchViewModel.startRegisteredConnection()
                             } else {
                                 potchPermissionLauncher.launch(missingPermissions.toTypedArray())
                             }
