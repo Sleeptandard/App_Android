@@ -285,7 +285,7 @@ fun PotchScreen(
         val selectionStatus = when {
             selectedAddress == null -> null
             bleState.isNotificationReady -> PotchSelectionStatus.COMPLETED
-            bleState.lastError != null && !bleState.isConnecting ->
+            bleState.lastError != null && !bleState.isConnecting && !bleState.isReconnecting ->
                 PotchSelectionStatus.FAILED
             else -> PotchSelectionStatus.CONNECTING
         }

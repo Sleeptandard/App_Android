@@ -33,9 +33,11 @@ class PotchV640RawLogTest {
 
     @Test fun readyPacketsAndMismatchedLengthsAreExcluded() {
         assertNull(PotchV640RawLog.encodeRecord(0, packet(0x5B, 54)))
+        assertNull(PotchV640RawLog.encodeRecord(0, packet(0x5D, 66)))
         assertNull(PotchV640RawLog.encodeRecord(0, packet(0x6F, 163)))
         assertNull(PotchV640RawLog.encodeRecord(0, packet(0x5A, 163)))
         assertNull(PotchV640RawLog.encodeRecord(0, packet(0x6E, 190)))
+        assertNull(PotchV640RawLog.encodeRecord(0, packet(0x5C, 190)))
     }
 
     @Test fun recoveryRetainsCompleteRecordsAndRepairsIncompleteWrites() {
@@ -45,11 +47,18 @@ class PotchV640RawLogTest {
         assertEquals(8L, file.length())
         val ppg = requireNotNull(PotchV640RawLog.encodeRecord(1, packet(0x5A, 190)))
         val ecg = requireNotNull(PotchV640RawLog.encodeRecord(2, packet(0x6E, 163)))
+        val gyroPacket = packet(0x5C, 238)
+        val ppgWithGyro = requireNotNull(PotchV640RawLog.encodeRecord(3, gyroPacket))
+        val record = ByteBuffer.wrap(ppgWithGyro).order(ByteOrder.LITTLE_ENDIAN)
+        assertEquals(3L, record.long)
+        assertEquals(238, record.short.toInt())
+        assertArrayEquals(gyroPacket, ByteArray(238).also(record::get))
         file.appendBytes(ppg)
         file.appendBytes(ecg)
+        file.appendBytes(ppgWithGyro)
         val complete = file.readBytes()
-        for (truncatedSize in listOf(5, 9, 10, 100)) {
-            file.appendBytes(ppg.copyOf(truncatedSize))
+        for (truncatedSize in listOf(5, 9, 10, 100, 247)) {
+            file.appendBytes(ppgWithGyro.copyOf(truncatedSize))
             PotchV640RawLog.prepareForAppend(file)
             assertArrayEquals(complete, file.readBytes())
         }

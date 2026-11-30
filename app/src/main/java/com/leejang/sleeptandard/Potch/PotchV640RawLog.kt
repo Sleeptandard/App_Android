@@ -15,7 +15,7 @@ internal object PotchV640RawLog {
     private val header = byteArrayOf(0x50, 0x36, 0x34, 0x30, 1, 0, 0, 0)
 
     fun encodeRecord(phoneTimeMillis: Long, packet: ByteArray): ByteArray? {
-        if (!isActivePacket(packet)) return null
+        if (!PotchV640Packet.isActivePacket(packet)) return null
         return ByteBuffer.allocate(RECORD_HEADER_SIZE + packet.size)
             .order(ByteOrder.LITTLE_ENDIAN)
             .putLong(phoneTimeMillis)
@@ -41,27 +41,19 @@ internal object PotchV640RawLog {
             if (!fileHeader.contentEquals(header)) throw IOException("Unsupported P640 file header")
 
             var end = HEADER_SIZE.toLong()
-            val payload = ByteArray(190)
+            val payload = ByteArray(PotchV640Packet.MAX_ACTIVE_PACKET_SIZE)
             while (length - end >= RECORD_HEADER_SIZE) {
                 input.readLong() // Timestamp has a fixed width and is kept verbatim.
                 val size = input.readUnsignedByte() or (input.readUnsignedByte() shl 8)
-                if (size != 190 && size != 163) throw IOException("Invalid P640 payload size: $size")
+                if (!PotchV640Packet.isActivePacketSize(size)) throw IOException("Invalid P640 payload size: $size")
                 val next = end + RECORD_HEADER_SIZE + size
                 if (next > length) break
                 input.readFully(payload, 0, size)
-                if (!isActivePacket(payload, size)) throw IOException("Invalid P640 packet header at $end")
+                if (!PotchV640Packet.isActivePacket(payload, size)) throw IOException("Invalid P640 packet header at $end")
                 end = next
             }
             end
         }
         if (completeEnd != length) RandomAccessFile(file, "rw").use { it.setLength(completeEnd) }
-    }
-
-    private fun isActivePacket(packet: ByteArray, length: Int = packet.size): Boolean {
-        if (length < 2 || PotchV640Packet.expectedSize(packet) != length) return false
-        return when (packet[1].toInt() and 0xFF) {
-            0x5A, 0x6E -> true
-            else -> false
-        }
     }
 }

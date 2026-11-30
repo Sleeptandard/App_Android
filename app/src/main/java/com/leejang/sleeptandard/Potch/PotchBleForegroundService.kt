@@ -336,7 +336,7 @@ class PotchBleForegroundService : Service() {
                     dataLogger?.logDebug(
                         TAG,
                         "ACTION_WRITE_COMMAND bytes=${payload.size}, " +
-                                "withoutResponse=$withoutResponse, started=$started",
+                                "requestedWithoutResponse=$withoutResponse, started=$started",
                         if (started) "I" else "E"
                     )
                 }
@@ -355,6 +355,7 @@ class PotchBleForegroundService : Service() {
             }
 
             ACTION_START_HOME_CONNECTION -> {
+                if (bleManager?.hasConnectionAttempt == true) return START_STICKY
                 isStoppingService = false
                 registerDeviceWhenReady = false
                 markSessionRunning(true)
@@ -362,6 +363,7 @@ class PotchBleForegroundService : Service() {
             }
 
             ACTION_START_DEVICE_DISCOVERY -> {
+                if (bleManager?.hasConnectionAttempt == true) return START_STICKY
                 isStoppingService = false
                 registerDeviceWhenReady = false
                 markSessionRunning(true)
@@ -587,10 +589,10 @@ class PotchBleForegroundService : Service() {
 
                 // BLE 상태에 따라 foreground notification 문구 변경
                 val text = when {
-                    state.isConnected -> "Potch 연결됨 · 데이터 수신 중"
+                    state.isNotificationReady -> "Potch 연결됨 · 데이터 수신 중"
                     state.isReconnecting -> "Potch 재연결 시도 중"
                     state.isScanning -> "Potch 검색 중"
-                    state.isConnecting -> "Potch 연결 중"
+                    state.isConnecting || state.isConnected -> "Potch 연결 중"
                     else -> "Potch 대기 중"
                 }
 

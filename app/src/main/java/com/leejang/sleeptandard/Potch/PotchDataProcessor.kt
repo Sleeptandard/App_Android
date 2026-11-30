@@ -706,8 +706,14 @@ class PotchDataProcessor(
         }
     }
 
-    private fun v640SensorData(optical: List<PotchV640Packet.Optical>, timestamp: Long): SensorData =
-        SensorData(
+    private fun v640SensorData(optical: List<PotchV640Packet.Optical>, timestamp: Long): SensorData {
+        val imuData = ByteArray(optical.sumOf { it.imu.size })
+        var imuOffset = 0
+        for (packet in optical) {
+            packet.imu.copyInto(imuData, imuOffset)
+            imuOffset += packet.imu.size
+        }
+        return SensorData(
             timestamp = timestamp,
             sequenceStart = optical.firstOrNull()?.sequence ?: 0,
             sequenceEnd = optical.lastOrNull()?.sequence ?: 0,
@@ -715,9 +721,10 @@ class PotchDataProcessor(
             ntcRaw = 0,
             batteryRaw = v640LastOptical?.batteryAdc ?: 0,
             ppgData = ByteArray(0),
-            imuData = ByteArray(0),
+            imuData = imuData,
             v640Optical = optical
         )
+    }
 
     @Synchronized
     internal fun processV640Tick() {

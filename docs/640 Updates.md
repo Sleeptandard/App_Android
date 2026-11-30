@@ -4,25 +4,28 @@ Android 앱의 Potch V640 전환 변경사항. 패킷과 원시 로그 형식은
 
 ## BLE 연결과 패킷 파싱
 
-- `Potch Dev`와 `Potch640` 이름을 V640으로 식별한다. V640 연결에 ATT MTU 193 이상을 요구하며, 알림 구독이 완료되면 Active 명령 `0x20`을 보낸다. [PotchBleManager.kt](../app/src/main/java/com/leejang/sleeptandard/Potch/PotchBleManager.kt)
+- `Potch Dev`와 `Potch640` 이름을 V640으로 식별한다. ATT MTU 247을 요청하며, 기존 Active 패킷은 MTU 193 이상, 자이로 포함 Active 패킷은 MTU 241 이상에서 수신할 수 있다. 알림 구독이 완료되면 Active 명령 `0x20`을 보낸다. [PotchBleManager.kt](../app/src/main/java/com/leejang/sleeptandard/Potch/PotchBleManager.kt)
 - 길이·헤더·CRC-16/CCITT-FALSE를 확인한다. PPG의 Green·Red·IR은 각각 19비트로 분리하고, ECG·호흡은 signed 24비트 big-endian으로 읽는다. ADS1292R 상태에서 RLD·RA·LA 전극 탈착을 읽고 배터리 충전 비트를 ADC 값과 분리한다. [PotchV640Packet.kt](../app/src/main/java/com/leejang/sleeptandard/Potch/PotchV640Packet.kt)
 
 | 모드 | 스트림 | 헤더 | 패킷 크기 | 패킷당 샘플 |
 | --- | --- | --- | ---: | --- |
 | Ready | PPG·IMU | `A5 5B` | 54 B | PPG 4세트, IMU 2개 |
 | Active | PPG·IMU | `A5 5A` | 190 B | PPG 16세트, IMU 8개 |
+| Ready | PPG·IMU·자이로 | `A5 5D` | 66 B | PPG 4세트, 가속도와 자이로 각 2개 |
+| Active | PPG·IMU·자이로 | `A5 5C` | 238 B | PPG 16세트, 가속도와 자이로 각 8개 |
 | Ready | ECG·임피던스 호흡 | `A5 6F` | 163 B | CH2 ECG와 CH1 호흡 각 25개 |
 | Active | ECG·임피던스 호흡 | `A5 6E` | 163 B | CH2 ECG와 CH1 호흡 각 25개 |
 
 ## 데이터 처리와 각성지표
 
-- Active ECG·호흡 250 Hz, PPG 128 Hz, IMU 64 Hz를 공통 MCU 타임스탬프로 맞추고, Android 포그라운드 서비스에서 1초마다 처리한다. 두 스트림의 시퀀스와 연속성은 각각 추적한다. IMU는 3축 가속도이며 1,024 LSB/g로 환산한다. [V640DataProcessor.kt](../app/src/main/java/com/leejang/sleeptandard/Potch/V640DataProcessor.kt) · [PotchBleForegroundService.kt](../app/src/main/java/com/leejang/sleeptandard/Potch/PotchBleForegroundService.kt)
+- Active ECG·호흡 250 Hz, PPG 128 Hz, IMU 64 Hz를 공통 MCU 타임스탬프로 맞추고, Android 포그라운드 서비스에서 1초마다 처리한다. 두 스트림의 시퀀스와 연속성은 각각 추적한다. 3축 가속도는 1,024 LSB/g로 환산한다. [V640DataProcessor.kt](../app/src/main/java/com/leejang/sleeptandard/Potch/V640DataProcessor.kt) · [PotchBleForegroundService.kt](../app/src/main/java/com/leejang/sleeptandard/Potch/PotchBleForegroundService.kt)
+- 자이로 포함 패킷은 iOS와 동일하게 PPG 뒤, CRC 앞에서 3축 자이로를 signed 16비트 little-endian으로 읽는다. DP와 실험장의 움직임 요약은 3축 가속도를 사용한다. [PotchV640Packet.kt](../app/src/main/java/com/leejang/sleeptandard/Potch/PotchV640Packet.kt) · [ExperimentScreen.kt](../app/src/main/java/com/leejang/sleeptandard/Screen/ExperimentScreen.kt)
 - iOS `DPFrame`의 44개 필드에 대응하는 Kotlin 출력을 추가했다. ECG 박동 검출, HRV 시간·주파수 지표, 호흡수·호흡변이도, 움직임, PPG PI·PWAD·PTT를 계산한다. DP와 화면에서 표시하는 심박에는 Green PPG 보조값이 포함될 수 있다. [V640DataProcessor.kt](../app/src/main/java/com/leejang/sleeptandard/Potch/V640DataProcessor.kt)
 - 각성 계산의 HR·HRV에는 CH2 ECG 박동 간격을 입력한다. RR에는 CH1 임피던스와 ECG 유래 호흡을 결합한 호흡수를, RRV에는 CH1 임피던스에서 검출한 호흡 간격을 입력한다. 각성 계산은 ECG·호흡 입력과 기존 Android 점수식 및 임계값을 사용한다. [PotchDataProcessor.kt](../app/src/main/java/com/leejang/sleeptandard/Potch/PotchDataProcessor.kt) · [PotchArousalCalculator.kt](../app/src/main/java/com/leejang/sleeptandard/Potch/PotchArousalCalculator.kt)
 
 ## 원시 로그
 
-- V640 알람 세션의 첫 유효 Active 패킷에서 `potch640_raw_*.bin`을 생성한다. PPG·IMU와 ECG·호흡 원본을 수신 순서대로 같은 파일에 기록한다. 파일은 8바이트 헤더 `P640` + 버전 1 + 예약 바이트 3개로 시작한다. 각 레코드는 휴대폰 수신 시각 8바이트(Unix ms LE), 페이로드 길이 2바이트(LE), 원본 패킷 190 또는 163바이트로 구성된다. [PotchV640RawLog.kt](../app/src/main/java/com/leejang/sleeptandard/Potch/PotchV640RawLog.kt)
+- V640 알람 세션의 첫 유효 Active 패킷에서 `potch640_raw_*.bin`을 생성한다. PPG·IMU와 ECG·호흡 원본을 수신 순서대로 같은 파일에 기록한다. 파일은 8바이트 헤더 `P640` + 버전 1 + 예약 바이트 3개로 시작한다. 각 레코드는 휴대폰 수신 시각 8바이트(Unix ms LE), 페이로드 길이 2바이트(LE), 원본 패킷 190·238·163바이트 중 하나로 구성된다. [PotchV640RawLog.kt](../app/src/main/java/com/leejang/sleeptandard/Potch/PotchV640RawLog.kt)
 - 원시 기록은 알람 해제 후 5분까지 이어진다. 앱 재시작 시 같은 알람 파일의 완전한 레코드를 유지하고 잘린 마지막 레코드를 제거한 뒤 이어 쓴다. V640 로그는 로컬로 내보내며, 서버 업로드 계약은 기존 142바이트 패킷 형식에 적용된다. 한 알람에서 두 기기 형식이 수신되면 형식별 파일을 생성한다. [PotchDataLogger.kt](../app/src/main/java/com/leejang/sleeptandard/Potch/PotchDataLogger.kt) · [AlarmLogSession.kt](../app/src/main/java/com/leejang/sleeptandard/Potch/AlarmLogSession.kt) · [기존 업로드 계약](potch-raw-upload-api.md)
 - BLE 디버그는 `potch_debug_log_*.txt`에, 안정 구간과 기준선 정보는 `potch_stability_episode_log_*.csv`에 기록한다. [PotchDataLogger.kt](../app/src/main/java/com/leejang/sleeptandard/Potch/PotchDataLogger.kt)
 

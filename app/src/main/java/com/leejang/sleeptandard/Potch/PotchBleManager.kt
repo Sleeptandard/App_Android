@@ -151,6 +151,7 @@ class PotchBleManager(
          * 타겟 기기로 판단한다.
          */
         private const val TARGET_NAME = "Potch"
+        private const val STOP_READY_STREAM: Byte = 0x12
         /**
          * 요청할 MTU 크기.
          *
@@ -163,10 +164,14 @@ class PotchBleManager(
         private const val TARGET_MTU = 247
         private const val MIN_REQUIRED_MTU = 145
         private const val SCAN_TIMEOUT_MS = 15_000L
+        private const val GATT_SETUP_TIMEOUT_MS = 15_000L
+        private const val BOND_TIMEOUT_MS = 60_000L
+        private const val NOTIFICATION_RETRY_DELAY_MS = 350L
     }
 
     // 메인 스레드에서 재연결 딜레이 작업을 실행하기 위한 Handler
     private val reconnectHandler = Handler(Looper.getMainLooper())
+    private val gattControlHandler = Handler(Looper.getMainLooper())
 
     // 사용자가 직접 연결 해제를 눌렀는지 구분하는 플래그
     private var manualDisconnect = false
@@ -192,15 +197,14 @@ class PotchBleManager(
      */
     private val appContext = context.applicationContext
 
-    // 연결마다 MTU/서비스 탐색을 한 번만 시작하도록 막는 플래그.
-    private var gattSetupStarted = false
+    private var notificationSetup: PotchNotificationSetup? = null
+    private var setupTimeout: Runnable? = null
 
     private var bondReceiverRegistered = false
 
     /**
      * ble.c 펌웨어가 peripheral 쪽에서 BT_SECURITY_L2를 요청하므로
-     * Android는 bond 상태를 관찰하고 UI/로그에만 반영한다.
-     * GATT 초기화와 CCCD 구독은 bond 완료를 기다리지 않고 즉시 진행한다.
+     * GATT 탐색은 바로 진행하고, 진행 중인 본딩이 끝난 뒤 CCCD를 쓴다.
      */
     private val bondStateReceiver = object : BroadcastReceiver() {
         @SuppressLint("MissingPermission")
@@ -216,6 +220,7 @@ class PotchBleManager(
 
             val activeDevice = gatt?.device ?: targetDevice ?: return
             if (device.address != activeDevice.address) return
+            val connection = gatt
 
             val newBondState = intent.getIntExtra(
                 BluetoothDevice.EXTRA_BOND_STATE,
@@ -246,14 +251,27 @@ class PotchBleManager(
                         event = "bond_completed",
                         message = "Peripheral-initiated L2 pairing/bonding completed"
                     )
+                    if (connection != null && _state.value.isConnected && !_state.value.isNotificationReady) {
+                        armSetupTimeout(connection, GATT_SETUP_TIMEOUT_MS)
+                        subscribeWhenReady(connection, isBonding = false)
+                    }
+                }
+
+                BluetoothDevice.BOND_BONDING -> {
+                    if (connection != null && _state.value.isConnected && !_state.value.isNotificationReady) {
+                        armSetupTimeout(connection, BOND_TIMEOUT_MS)
+                    }
                 }
 
                 BluetoothDevice.BOND_NONE -> {
                     if (previousBondState == BluetoothDevice.BOND_BONDING) {
-                        val msg =
-                            "Bluetooth pairing was canceled or failed. GATT setup continues, but the firmware may disconnect if L2 security is required."
+                        val msg = "팟치 페어링이 취소되었거나 실패했습니다."
                         dataLogger.logConnectionEvent("bond_failed_or_canceled", msg)
-                        _state.update { it.copy(lastError = msg, lastLog = msg) }
+                        if (connection != null && !_state.value.isNotificationReady) {
+                            failGattSetup(connection, msg, retry = false)
+                        } else {
+                            _state.update { it.copy(lastError = msg, lastLog = msg) }
+                        }
                     }
                 }
             }
@@ -295,8 +313,9 @@ class PotchBleManager(
      * BLE 연결 이후 Service 탐색, Characteristic 구독,
      * 연결 해제 등에 사용된다.
      */
-    private var gatt: BluetoothGatt? = null
+    @Volatile private var gatt: BluetoothGatt? = null
     @Volatile private var v640DeviceAddress: String? = null
+    internal val hasConnectionAttempt: Boolean get() = gatt != null || isReconnecting
 
     /**
      * 스캔으로 발견한 Potch 기기.
@@ -343,6 +362,7 @@ class PotchBleManager(
          */
         @SuppressLint("MissingPermission")
         override fun onScanResult(callbackType: Int, result: ScanResult) {
+            if (manualDisconnect || !_state.value.isScanning) return
             // 발견된 BLE 기기 객체
             val device = result.device
 
@@ -426,6 +446,7 @@ class PotchBleManager(
          * BLE 스캔 자체가 실패했을 때 호출된다.
          */
         override fun onScanFailed(errorCode: Int) {
+            if (manualDisconnect || !_state.value.isScanning) return
             reconnectHandler.removeCallbacks(scanTimeoutRunnable)
             isReconnecting = false
             val message = "Scan failed: $errorCode"
@@ -473,6 +494,13 @@ class PotchBleManager(
      * 연결 성공/실패, MTU 변경, 서비스 발견,
      * characteristic notify 수신 등을 담당한다.
      */
+    private fun onActiveGatt(connection: BluetoothGatt, action: () -> Unit) {
+        // Bond broadcasts, setup callbacks and UI actions update the same link on the main thread.
+        gattControlHandler.post {
+            if (gatt === connection && !manualDisconnect) action()
+        }
+    }
+
     private val gattCallback = object : BluetoothGattCallback() {
 
         /**
@@ -489,12 +517,7 @@ class PotchBleManager(
             gatt: BluetoothGatt,
             status: Int,
             newState: Int
-        ) {
-            if (manualDisconnect && newState == BluetoothProfile.STATE_CONNECTED) {
-                // A late successful callback must not reopen a terminally closed BLE log.
-                gatt.disconnect()
-                return
-            }
+        ) = onActiveGatt(gatt) {
             Log.e(
                 TAG,
                 "onConnectionStateChange: status=$status, newState=$newState, manualDisconnect=$manualDisconnect, isReconnecting=$isReconnecting, attempt=$reconnectAttempt"
@@ -533,10 +556,11 @@ class PotchBleManager(
                     scheduleReconnect()
                 }
 
-                return
+                return@onActiveGatt
             }
             when (newState) {
                 BluetoothProfile.STATE_CONNECTED -> {
+                    if (notificationSetup != null) return@onActiveGatt
                     // 새 GATT 연결(최초 연결/재연결)마다 분석 session을 완전히 초기화한다.
                     // 이전 연결의 partial frame, PPG window, HRV IBI가 새 연결과 섞이지 않게 한다.
                     dataProcessor.reset()
@@ -549,9 +573,8 @@ class PotchBleManager(
 
                     manualDisconnect = false
                     isReconnecting = false
-                    reconnectAttempt = 0
-                    reconnectScanFallbackUsed = false
                     reconnectHandler.removeCallbacksAndMessages(null)
+                    notificationSetup = PotchNotificationSetup()
 
                     // BLE diagnostics alone start on successful connection. Alarm files are independent.
                     dataLogger.startBleLogging()
@@ -573,12 +596,11 @@ class PotchBleManager(
                         )
                     }
 
-                    gattSetupStarted = false
-
                     _state.update {
                         it.copy(
                             bondState = gatt.device.bondState,
                             isNotificationReady = false,
+                            mtu = 23,
                             txPhy = null,
                             rxPhy = null
                         )
@@ -636,10 +658,11 @@ class PotchBleManager(
         /**
          * requestMtu() 요청 결과가 도착했을 때 호출된다.
          *
-         * MTU 변경 성공/실패 여부와 관계없이 이후 Service discovery를 시작한다.
+         * 충분한 MTU를 확인한 뒤 서비스 탐색을 시작한다.
          */
         @SuppressLint("MissingPermission")
-        override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+        override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) = onActiveGatt(gatt) {
+            if (notificationSetup?.stage != PotchNotificationSetup.Stage.MTU) return@onActiveGatt
 
             val msg = "MTU changed: mtu=$mtu, status=$status"
 
@@ -664,13 +687,12 @@ class PotchBleManager(
                 val failure =
                     "Usable MTU negotiation failed: mtu=$mtu, status=$status, required>=$requiredMtu"
                 dataLogger.logConnectionEvent("mtu_too_small", failure)
-                error(failure)
-                gatt.disconnect()
-                return
+                failGattSetup(gatt, failure)
+                return@onActiveGatt
             }
 
             // MTU 설정 후 Potch Service를 찾기 위해 서비스 탐색 시작
-            gatt.discoverServices()
+            discoverGattServices(gatt)
         }
 
 
@@ -680,7 +702,7 @@ class PotchBleManager(
             txPhy: Int,
             rxPhy: Int,
             status: Int
-        ) {
+        ) = onActiveGatt(gatt) {
             val msg = "PHY updated: tx=${phyLabel(txPhy)}, rx=${phyLabel(rxPhy)}, status=$status"
             Log.i(TAG, msg)
             dataLogger.logConnectionEvent("phy_updated", msg)
@@ -697,27 +719,28 @@ class PotchBleManager(
          * BLE 기기의 Service 탐색이 끝났을 때 호출된다.
          */
         @SuppressLint("MissingPermission")
-        override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
+        override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) = onActiveGatt(gatt) {
+            if (notificationSetup?.stage != PotchNotificationSetup.Stage.DISCOVERING) return@onActiveGatt
             // 서비스 탐색 실패 처리
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 Log.d(TAG,"onServicesDiscovered: GATT Fail")
                 dataLogger.logDebug(TAG, "onServicesDiscovered: GATT Fail")
-                error("Service discovery failed: $status")
-                return
+                failGattSetup(gatt, "Service discovery failed: $status")
+                return@onActiveGatt
             }
 
             // Potch 펌웨어에 정의된 Service UUID를 찾는다.
             val service = gatt.getService(SERVICE_UUID)
             if (service == null) {
-                error("Service not found: $SERVICE_UUID")
-                return
+                failGattSetup(gatt, "Service not found: $SERVICE_UUID")
+                return@onActiveGatt
             }
 
             // 해당 Service 안에서 센서 데이터 notify용 Characteristic을 찾는다.
             val characteristic = service.getCharacteristic(CHAR_UUID)
             if (characteristic == null) {
-                error("Characteristic not found: $CHAR_UUID")
-                return
+                failGattSetup(gatt, "Characteristic not found: $CHAR_UUID")
+                return@onActiveGatt
             }
 
             val supportsNotify =
@@ -729,8 +752,8 @@ class PotchBleManager(
                         BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE != 0
 
             if (!supportsNotify) {
-                error("Data characteristic does not support Notify: $CHAR_UUID")
-                return
+                failGattSetup(gatt, "Data characteristic does not support Notify: $CHAR_UUID")
+                return@onActiveGatt
             }
 
             val propertyMsg =
@@ -757,8 +780,8 @@ class PotchBleManager(
                 )
             }
 
-            // 이 characteristic의 notify를 활성화한다.
-            enableNotification(gatt, characteristic)
+            notificationSetup?.characteristicDiscovered()
+            subscribeWhenReady(gatt)
         }
 
         /**
@@ -766,51 +789,37 @@ class PotchBleManager(
          *
          * notify 활성화를 위해 descriptor에 값을 쓰면 이 함수가 호출된다.
          */
+        @SuppressLint("MissingPermission")
         override fun onDescriptorWrite(
             gatt: BluetoothGatt,
             descriptor: BluetoothGattDescriptor,
             status: Int
-        ) {
-            // 우리가 쓴 descriptor가 CCCD인지 확인
-            if (descriptor.uuid == CCCD_UUID) {
-                if (status == BluetoothGatt.GATT_SUCCESS) {
-                    val msg = "Subscribed to characteristic: $CHAR_UUID"
+        ) = onActiveGatt(gatt) {
+            if (descriptor.uuid != CCCD_UUID || descriptor.characteristic.uuid != CHAR_UUID) return@onActiveGatt
+            val setup = notificationSetup ?: return@onActiveGatt
+            if (setup.stage != PotchNotificationSetup.Stage.WRITING) return@onActiveGatt
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                retryNotification(gatt, "CCCD write failed: status=$status, bond=${bondStateLabel(gatt.device.bondState)}")
+                return@onActiveGatt
+            }
+            setup.subscribed()
+            clearSetupTimeout()
+            reconnectAttempt = 0
+            reconnectScanFallbackUsed = false
 
-                    Log.i(TAG, msg)
-                    dataLogger.logDebug(TAG, msg, "I")
-
-                    dataLogger.logConnectionEvent(
-                        event = "notify_subscribed",
-                        message = msg
-                    )
-
-                    _state.update {
-                        it.copy(
-                            isNotificationReady = true,
-                            bondState = gatt.device.bondState,
-                            lastError = null,
-                            lastLog = msg
-                        )
-                    }
-                    if (gatt === this@PotchBleManager.gatt && v640DeviceAddress == gatt.device.address) {
-                        // A live Android receiving session uses V640 Active notifications.
-                        val withResponse = _state.value.supportsWrite
-                        writeCommand(byteArrayOf(0x20), withoutResponse = !withResponse)
-                    }
-                } else {
-                    val msg =
-                        "CCCD write failed: status=$status, bond=${bondStateLabel(gatt.device.bondState)}"
-
-                    Log.e(TAG, msg)
-                    dataLogger.logDebug(TAG, msg, "E")
-
-                    dataLogger.logConnectionEvent(
-                        event = "notify_subscribe_failed",
-                        message = msg
-                    )
-
-                    error(msg)
-                }
+            val msg = "Subscribed to characteristic: $CHAR_UUID"
+            Log.i(TAG, msg)
+            dataLogger.logConnectionEvent("notify_subscribed", msg)
+            _state.update {
+                it.copy(
+                    isNotificationReady = true,
+                    bondState = gatt.device.bondState,
+                    lastError = null,
+                    lastLog = msg
+                )
+            }
+            if (v640DeviceAddress == gatt.device.address) {
+                writeCommand(byteArrayOf(0x20), withoutResponse = !_state.value.supportsWrite)
             }
         }
 
@@ -825,7 +834,7 @@ class PotchBleManager(
             characteristic: BluetoothGattCharacteristic
         ) {
             // 우리가 구독한 Potch characteristic에서 온 데이터인지 확인
-            if (characteristic.uuid == CHAR_UUID) {
+            if (gatt === this@PotchBleManager.gatt && characteristic.uuid == CHAR_UUID) {
                 // 수신된 raw byte 데이터
                 val value = characteristic.value ?: return
 
@@ -846,7 +855,7 @@ class PotchBleManager(
             value: ByteArray
         ) {
             // 우리가 구독한 Potch characteristic에서 온 데이터인지 확인
-            if (characteristic.uuid == CHAR_UUID) {
+            if (gatt === this@PotchBleManager.gatt && characteristic.uuid == CHAR_UUID) {
 
 
                 // 수신된 raw byte 데이터를 파서로 전달
@@ -859,8 +868,8 @@ class PotchBleManager(
             gatt: BluetoothGatt,
             characteristic: BluetoothGattCharacteristic,
             status: Int
-        ) {
-            if (characteristic.uuid != CHAR_UUID) return
+        ) = onActiveGatt(gatt) {
+            if (characteristic.uuid != CHAR_UUID) return@onActiveGatt
 
             val message = if (status == BluetoothGatt.GATT_SUCCESS) {
                 "Potch command write completed"
@@ -899,6 +908,7 @@ class PotchBleManager(
     }
 
     private fun startScanInternal(selectionRequired: Boolean) {
+        if (hasConnectionAttempt) return
 
         Log.d(TAG, "startScan() called")
         dataLogger.logDebug(TAG, "startScan() called")
@@ -1014,6 +1024,8 @@ class PotchBleManager(
 
     @SuppressLint("MissingPermission")
     fun selectDiscoveredDevice(address: String): Boolean {
+        gatt?.let { return it.device.address == address }
+        if (!isSelectionScan) return false
         val device = discoveredDeviceObjects[address]
         if (device == null) {
             error("선택한 Potch를 더 이상 찾을 수 없습니다. 다시 검색해 주세요.")
@@ -1033,6 +1045,7 @@ class PotchBleManager(
 
     @SuppressLint("MissingPermission")
     fun connectToAddress(address: String, registeredName: String? = null): Boolean {
+        if (hasConnectionAttempt) return true
         val adapter = bluetoothAdapter
         if (adapter == null) {
             error("Bluetooth adapter not available")
@@ -1057,6 +1070,7 @@ class PotchBleManager(
 
         manualDisconnect = false
         isSelectionScan = false
+        stopScan()
         targetDevice = device
         connect(device)
         return true
@@ -1093,6 +1107,7 @@ class PotchBleManager(
      */
     @SuppressLint("MissingPermission")
     private fun connect(device: BluetoothDevice) {
+        if (gatt != null) return
         // 연결에도 BLUETOOTH_CONNECT 권한이 필요하다.
         if (!hasBlePermissions()) {
             error("Missing Bluetooth permissions")
@@ -1174,13 +1189,7 @@ class PotchBleManager(
         }
     }
 
-    /**
-     * Potch510 Data Characteristic으로 명령 payload를 전송한다.
-     *
-     * 최신 guide는 characteristic이 Write/Write Without Response를 지원한다고 명시하지만
-     * 명령 opcode와 payload 형식은 제공하지 않는다. 따라서 이 함수는 raw payload 전송만
-     * 담당하며, 수동 로깅 트리거 등의 실제 명령 바이트는 펌웨어 명세가 정해진 뒤 호출부에서 넣는다.
-     */
+    /** Potch 640의 Ready 스트리밍 종료 명령은 특성이 지원하면 Write With Response로 전송한다. */
     @SuppressLint("MissingPermission")
     fun writeCommand(
         payload: ByteArray,
@@ -1209,12 +1218,19 @@ class PotchBleManager(
             return false
         }
 
-        val requestedWriteType = if (withoutResponse) {
+        val isV640StopReadyStream = v640DeviceAddress == activeGatt.device.address &&
+                payload.size == 1 && payload[0] == STOP_READY_STREAM
+        val useWithoutResponse = if (isV640StopReadyStream) {
+            characteristic.properties and BluetoothGattCharacteristic.PROPERTY_WRITE == 0
+        } else {
+            withoutResponse
+        }
+        val writeType = if (useWithoutResponse) {
             BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
         } else {
             BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
         }
-        val requiredProperty = if (withoutResponse) {
+        val requiredProperty = if (useWithoutResponse) {
             BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE
         } else {
             BluetoothGattCharacteristic.PROPERTY_WRITE
@@ -1222,7 +1238,7 @@ class PotchBleManager(
 
         if (characteristic.properties and requiredProperty == 0) {
             error(
-                if (withoutResponse) {
+                if (useWithoutResponse) {
                     "Potch characteristic does not support Write Without Response"
                 } else {
                     "Potch characteristic does not support Write"
@@ -1235,11 +1251,11 @@ class PotchBleManager(
             activeGatt.writeCharacteristic(
                 characteristic,
                 payload,
-                requestedWriteType
+                writeType
             ) == BluetoothStatusCodes.SUCCESS
         } else {
             @Suppress("DEPRECATION")
-            characteristic.writeType = requestedWriteType
+            characteristic.writeType = writeType
             @Suppress("DEPRECATION")
             characteristic.value = payload.copyOf()
             @Suppress("DEPRECATION")
@@ -1249,7 +1265,7 @@ class PotchBleManager(
         if (started) {
             dataLogger.logDebug(
                 TAG,
-                "Potch command write started: bytes=${payload.size}, withoutResponse=$withoutResponse",
+                "Potch command write started: bytes=${payload.size}, withoutResponse=$useWithoutResponse",
                 "I"
             )
         } else {
@@ -1318,14 +1334,7 @@ class PotchBleManager(
             message = "bond=${bondStateLabel(bondState)}, forcedCreateBond=false"
         )
 
-        requestMtuAndDiscoverServices(gatt)
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun requestMtuAndDiscoverServices(gatt: BluetoothGatt) {
-        if (gattSetupStarted) return
-        gattSetupStarted = true
-
+        armSetupTimeout(gatt, if (bondState == BluetoothDevice.BOND_BONDING) BOND_TIMEOUT_MS else GATT_SETUP_TIMEOUT_MS)
         val requested = gatt.requestMtu(TARGET_MTU)
         dataLogger.logConnectionEvent(
             event = "mtu_requested",
@@ -1333,8 +1342,20 @@ class PotchBleManager(
         )
 
         if (!requested) {
-            log("MTU request could not start. Discovering services with current MTU.")
-            gatt.discoverServices()
+            if (v640DeviceAddress == gatt.device.address) {
+                failGattSetup(gatt, "V640 MTU 협상 요청을 시작하지 못했습니다.")
+            } else {
+                log("MTU request could not start. Discovering services with current MTU.")
+                discoverGattServices(gatt)
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun discoverGattServices(connection: BluetoothGatt) {
+        if (notificationSetup?.startDiscovery() != true) return
+        if (!connection.discoverServices()) {
+            failGattSetup(connection, "Potch 서비스 탐색 요청을 시작하지 못했습니다.")
         }
     }
 
@@ -1383,42 +1404,94 @@ class PotchBleManager(
      * 2. CCCD descriptor에 ENABLE_NOTIFICATION_VALUE 쓰기
      */
     @SuppressLint("MissingPermission")
-    private fun enableNotification(
-        gatt: BluetoothGatt,
-        characteristic: BluetoothGattCharacteristic
+    private fun subscribeWhenReady(
+        connection: BluetoothGatt,
+        isBonding: Boolean = connection.device.bondState == BluetoothDevice.BOND_BONDING
     ) {
-        Log.d(TAG,"enableNotification() Called")
-        dataLogger.logDebug(TAG, "enableNotification() Called")
-
-
-        // Android 로컬 쪽에서 해당 characteristic notify를 받을 준비를 한다.
-        val notificationSet = gatt.setCharacteristicNotification(characteristic, true)
-        if (!notificationSet) {
-            error("setCharacteristicNotification failed")
-            return
+        val characteristic = notifyCharacteristic ?: return
+        when (notificationSetup?.nextWrite(isBonding)) {
+            PotchNotificationSetup.WriteAction.WAIT_FOR_BOND -> {
+                dataLogger.logConnectionEvent("notify_waiting_for_bond", "CCCD deferred while pairing")
+                log("팟치 페어링 완료 대기 중")
+                armSetupTimeout(connection, BOND_TIMEOUT_MS)
+                return
+            }
+            PotchNotificationSetup.WriteAction.WRITE -> Unit
+            else -> return
         }
 
-        // notify 활성화 값을 쓸 CCCD descriptor를 찾는다.
         val descriptor = characteristic.getDescriptor(CCCD_UUID)
         if (descriptor == null) {
-            error("CCCD descriptor not found")
+            failGattSetup(connection, "CCCD descriptor not found")
             return
         }
-
-        // Android 13 이상에서는 writeDescriptor(descriptor, value) 형태 사용
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            gatt.writeDescriptor(
+        if (!connection.setCharacteristicNotification(characteristic, true)) {
+            retryNotification(connection, "setCharacteristicNotification failed")
+            return
+        }
+        val accepted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            connection.writeDescriptor(
                 descriptor,
                 BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-            )
+            ) == BluetoothStatusCodes.SUCCESS
         } else {
-            // Android 12 이하에서는 descriptor.value에 먼저 값을 넣고 writeDescriptor 호출
             @Suppress("DEPRECATION")
             descriptor.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-
             @Suppress("DEPRECATION")
-            gatt.writeDescriptor(descriptor)
+            connection.writeDescriptor(descriptor)
         }
+        dataLogger.logConnectionEvent("notify_requested", "CCCD accepted=$accepted, bond=${bondStateLabel(connection.device.bondState)}")
+        if (!accepted) retryNotification(connection, "Android가 CCCD 쓰기 요청을 거절했습니다.")
+    }
+
+    private fun retryNotification(connection: BluetoothGatt, reason: String) {
+        dataLogger.logConnectionEvent("notify_subscribe_failed", reason)
+        val setup = notificationSetup ?: return
+        if (!setup.queueRetry()) {
+            failGattSetup(connection, reason)
+            return
+        }
+        reconnectHandler.postDelayed({
+            if (gatt === connection && !manualDisconnect && notificationSetup === setup) {
+                setup.resumeRetry()
+                subscribeWhenReady(connection)
+            }
+        }, NOTIFICATION_RETRY_DELAY_MS)
+    }
+
+    private fun armSetupTimeout(connection: BluetoothGatt, delayMillis: Long) {
+        clearSetupTimeout()
+        val timeout = Runnable {
+            if (gatt === connection && !manualDisconnect && !_state.value.isNotificationReady) {
+                val stage = notificationSetup?.stage
+                failGattSetup(connection, "팟치 연결 준비 시간 초과 ($stage)")
+            }
+        }
+        setupTimeout = timeout
+        reconnectHandler.postDelayed(timeout, delayMillis)
+    }
+
+    private fun clearSetupTimeout() {
+        setupTimeout?.let(reconnectHandler::removeCallbacks)
+        setupTimeout = null
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun failGattSetup(connection: BluetoothGatt, reason: String, retry: Boolean = true) {
+        if (gatt !== connection || manualDisconnect) return
+        dataLogger.logConnectionEvent("gatt_setup_failed", reason)
+        dataProcessor.reset()
+        runCatching { connection.disconnect() }
+        closeGatt()
+        if (!retry) {
+            finishBleLogging(reason)
+            return
+        }
+        _state.update {
+            it.copy(isConnected = false, isConnecting = false, lastError = reason, lastLog = reason)
+        }
+        isReconnecting = false
+        scheduleReconnect()
     }
 
     /**
@@ -1439,7 +1512,8 @@ class PotchBleManager(
             // GATT와 characteristic 참조 제거
             gatt = null
             notifyCharacteristic = null
-            gattSetupStarted = false
+            notificationSetup = null
+            clearSetupTimeout()
             _state.update {
                 it.copy(
                     supportsWrite = false,

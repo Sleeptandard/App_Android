@@ -32,6 +32,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -74,7 +75,8 @@ import kotlin.math.sqrt
 
 @Composable
 fun ExperimentScreen(
-    viewModel: PotchBleViewModel = viewModel()
+    viewModel: PotchBleViewModel = viewModel(),
+    goPotchConnectionScreen: () -> Unit = {}
 ) {
     val bleState by viewModel.bleState.collectAsState()
     val processorState by viewModel.processorState.collectAsState()
@@ -82,6 +84,16 @@ fun ExperimentScreen(
     val lastExportMessage by viewModel.lastExportMessage.collectAsState()
 
     val selectedLogNames = remember { mutableStateListOf<String>() }
+    var connectionRequested by rememberSaveable { mutableStateOf(false) }
+
+    LaunchedEffect(connectionRequested, bleState.isDeviceSelectionRequired, bleState.isNotificationReady) {
+        if (connectionRequested && bleState.isDeviceSelectionRequired) {
+            connectionRequested = false
+            goPotchConnectionScreen()
+        } else if (bleState.isNotificationReady) {
+            connectionRequested = false
+        }
+    }
 
     val sensorData = processorState.lastParsedData
     val electricalPacket = processorState.latestV640Ecg
@@ -138,10 +150,14 @@ fun ExperimentScreen(
 
 
     LaunchedEffect(sensorData, showV640) {
+        if (sensorData == null) {
+            greenSamples.clear()
+            return@LaunchedEffect
+        }
         val samples = if (showV640) {
-            sensorData?.v640Optical.orEmpty().flatMap { it.green.asList() }
+            sensorData.v640Optical.flatMap { it.green.asList() }
         } else {
-            sensorData?.ppgData?.let(::decodeGreenPpg)?.asList().orEmpty()
+            decodeGreenPpg(sensorData.ppgData).asList()
         }
         if (samples.isNotEmpty()) {
             greenSamples.addAll(samples)
@@ -149,10 +165,6 @@ fun ExperimentScreen(
                 greenSamples.removeAt(0)
             }
         }
-    }
-
-    LaunchedEffect(processorState.parsedSuperFrameCount) {
-        if (processorState.parsedSuperFrameCount == 0) greenSamples.clear()
     }
 
     LaunchedEffect(Unit) {
@@ -261,7 +273,10 @@ fun ExperimentScreen(
 
         ConnectionSection(
             bleState = bleState,
-            onConnect = viewModel::startScan,
+            onConnect = {
+                connectionRequested = true
+                viewModel.startRegisteredConnection()
+            },
             onDisconnect = viewModel::stopReconnectAndSaveLog,
             onRemoveRegisteredPotch = viewModel::removeRegisteredPotch,
             onReset = viewModel::resetProcessor
@@ -278,7 +293,7 @@ fun ExperimentScreen(
                     HeartRateSource.NONE -> null
                 }
             } else null,
-            movementSummary = sensorData?.imuData?.let(::calculateImuSummary),
+            movementSummary = sensorData?.imuData?.let { calculateImuSummary(it, showV640) },
             greenMax = processorState.lastGreenMax
         )
 
@@ -367,9 +382,10 @@ private fun ConnectionSection(
 ) {
     SectionCard("BLE 연결") {
         StatusLine("상태", when {
-            bleState.isConnected -> "연결됨"
+            bleState.isNotificationReady -> "연결됨"
             bleState.isReconnecting -> "재연결 중"
             bleState.isScanning -> "검색 중"
+            bleState.isConnected || bleState.isConnecting -> "연결 중"
             else -> "대기"
         })
         StatusLine("기기", bleState.deviceName ?: "--")
@@ -390,7 +406,10 @@ private fun ConnectionSection(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            ActionButton("연결", onConnect, Modifier.weight(1f))
+            ActionButton(
+                "연결", onConnect, Modifier.weight(1f),
+                enabled = !bleState.isConnected && !bleState.isConnecting && !bleState.isScanning && !bleState.isReconnecting
+            )
             ActionButton("종료·저장", onDisconnect, Modifier.weight(1f))
         }
         Row(
@@ -1135,15 +1154,17 @@ private data class ImuSummary(
     val label: String
 )
 
-private fun calculateImuSummary(data: ByteArray): ImuSummary? {
+private fun calculateImuSummary(data: ByteArray, isV640: Boolean): ImuSummary? {
+    val sampleBytes = if (isV640) PotchV640Packet.IMU_SAMPLE_BYTES else 12
+    val lsbPerG = if (isV640) PotchV640Packet.IMU_LSB_PER_G else ACCEL_LSB_PER_G
     val samples = mutableListOf<Triple<Double, Double, Double>>()
     var offset = 0
-    while (offset + 11 < data.size) {
-        val x = readInt16(data, offset) / ACCEL_LSB_PER_G
-        val y = readInt16(data, offset + 2) / ACCEL_LSB_PER_G
-        val z = readInt16(data, offset + 4) / ACCEL_LSB_PER_G
+    while (offset + sampleBytes <= data.size) {
+        val x = readInt16(data, offset) / lsbPerG
+        val y = readInt16(data, offset + 2) / lsbPerG
+        val z = readInt16(data, offset + 4) / lsbPerG
         samples += Triple(x, y, z)
-        offset += 12
+        offset += sampleBytes
     }
     if (samples.isEmpty()) return null
     val magnitudes = samples.map { (x, y, z) -> sqrt(x * x + y * y + z * z) }

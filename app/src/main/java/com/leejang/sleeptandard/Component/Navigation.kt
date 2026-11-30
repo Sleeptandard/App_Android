@@ -479,7 +479,13 @@ fun AppNav(
 
         /** 실험장 **/
         composable(Screen.Experiment.route){
-            ExperimentScreen()
+            ExperimentScreen(
+                goPotchConnectionScreen = {
+                    rememberNavController.navigate(Screen.PotchConnection.route) {
+                        launchSingleTop = true
+                    }
+                }
+            )
         }
 
         composable(Screen.AlarmRing.route){

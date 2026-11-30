@@ -20,6 +20,7 @@ class PotchV640ProcessorTest {
             assertEquals(0x725AB, ppg.ir.first())
             assertEquals(0xFFF, ppg.batteryAdc)
             assertTrue(ppg.isCharging)
+            assertTrue(ppg.gyro.isEmpty())
             assertEquals(if (active) 0xFEDC_BA98L else null, ppg.timestamp)
 
             val electrical = ecgPacket(active, 60001, 0xFEDC_BA98L, status = 0xCA0000)
@@ -37,6 +38,40 @@ class PotchV640ProcessorTest {
             assertTrue(ecg.laOff)
             assertTrue(ecg.rldOff)
             assertFalse(ecg.raOff)
+        }
+    }
+
+    @Test
+    fun readyAndActiveGyroPacketsPublishBatteryPpgAndAccelerometerWithElectrodesOff() {
+        for (active in listOf(false, true)) {
+            val processor = PotchDataProcessor(elapsedRealtime = { 0L })
+            val optical = opticalPacket(active, 12, 100L, withGyro = true)
+            assertEquals(optical.size, PotchV640Packet.expectedSize(optical))
+            processor.processIncomingData(ecgPacket(active, 73, 100L, status = 0xC40000))
+            processor.processIncomingData(optical)
+            processor.processV640Tick()
+
+            val state = processor.state.value
+            assertEquals(2, state.validMiniPackets)
+            assertEquals(0, state.crcErrorCount)
+            assertTrue(state.latestV640Ecg?.leadOff == true)
+            val sensor = requireNotNull(state.lastParsedData)
+            val opticalSamples = sensor.v640Optical.single()
+            assertEquals(active, opticalSamples.active)
+            assertEquals(if (active) 100L else null, opticalSamples.timestamp)
+            assertTrue(sensor.batteryVoltage.isFinite())
+            assertEquals(0xFFF, sensor.batteryRaw)
+            assertTrue(opticalSamples.isCharging)
+            val sampleCount = if (active) 16 else 4
+            assertArrayEquals(IntArray(sampleCount) { 0x7FFFE }, opticalSamples.green)
+            assertArrayEquals(IntArray(sampleCount) { 0x40123 }, opticalSamples.red)
+            assertArrayEquals(IntArray(sampleCount) { 0x725AB }, opticalSamples.ir)
+            val imuCount = if (active) 8 else 2
+            assertEquals(imuCount * 6, sensor.imuData.size)
+            assertArrayEquals(opticalSamples.imu, sensor.imuData)
+            assertEquals(1024, PotchV640Packet.readU16(sensor.imuData, sensor.imuData.size - 2))
+            assertEquals(imuCount * 3, opticalSamples.gyro.size)
+            assertArrayEquals(shortArrayOf(-32768, 1234, -1), opticalSamples.gyro.copyOf(3))
         }
     }
 
@@ -154,21 +189,34 @@ class PotchV640ProcessorTest {
         assertNull(state.arousalState.rrvRmssdMs)
     }
 
-    private fun opticalPacket(active: Boolean, seq: Int, timestamp: Long, generateSignal: Boolean = false): ByteArray {
-        val data = ByteArray(if (active) 190 else 54)
+    private fun opticalPacket(
+        active: Boolean,
+        seq: Int,
+        timestamp: Long,
+        generateSignal: Boolean = false,
+        withGyro: Boolean = false
+    ): ByteArray {
+        val baseSize = if (active) 190 else 54
+        val gyroBytes = if (withGyro) (if (active) 48 else 12) else 0
+        val data = ByteArray(baseSize + gyroBytes)
         data[0] = 0xA5.toByte()
-        data[1] = (if (active) 0x5A else 0x5B).toByte()
+        data[1] = ((if (active) 0x5A else 0x5B) + (if (withGyro) 2 else 0)).toByte()
         putLe(data, 2, seq.toLong(), 2)
         if (active) putLe(data, 4, timestamp, 4)
         putLe(data, if (active) 8 else 4, if (generateSignal) 0x0FFF else 0x8FFF, 2)
         val imu = if (active) 12 else 8
         val ppg = if (active) 60 else 20
         for (offset in imu until ppg step 6) putLe(data, offset + 4, 1024, 2)
-        for (i in 0 until (data.size - 2 - ppg) / 8) {
+        for (i in 0 until (baseSize - 2 - ppg) / 8) {
             val t = timestamp / 1000.0 + i / 128.0
             val green = if (generateSignal) (70_000 + 900 * sin(2 * PI * (t - 0.2))).roundToInt() else 0x7FFFE
             val packed = green.toLong() or (0x40123L shl 19) or (0x725ABL shl 38)
             putLe(data, ppg + i * 8, packed, 8)
+        }
+        for (offset in baseSize - 2 until data.size - 2 step 6) {
+            putLe(data, offset, -32768, 2)
+            putLe(data, offset + 2, 1234, 2)
+            putLe(data, offset + 4, -1, 2)
         }
         finishCrc(data)
         return data

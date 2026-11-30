@@ -82,7 +82,7 @@ class PotchBleViewModel(
         ContextCompat.startForegroundService(context, intent)
     }
 
-    fun startHomeConnection() {
+    fun startRegisteredConnection() {
         val context = getApplication<Application>().applicationContext
         val intent = Intent(context, PotchBleForegroundService::class.java).apply {
             action = PotchBleForegroundService.ACTION_START_HOME_CONNECTION
