@@ -32,6 +32,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import androidx.core.content.edit
@@ -192,6 +193,7 @@ class PotchBleForegroundService : Service() {
      * - 대용량 파일 저장 같은 작업은 별도로 Dispatchers.IO로 넘긴다.
      */
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val alarmPrefs by lazy { AlarmPreferences(this) }
 
     /**
      * Potch 수신 데이터를 CSV 파일로 저장하는 객체.
@@ -270,6 +272,7 @@ class PotchBleForegroundService : Service() {
         when (intent?.action) {
             ACTION_SYNC_ALARM_LOGGING -> {
                 syncAlarmLogging()
+                bleManager?.setV640SensorMode(desiredV640SensorMode())
                 stopServiceIfIdle()
             }
             ACTION_FINISH_POST_ALARM_LOGGING -> {
@@ -285,7 +288,10 @@ class PotchBleForegroundService : Service() {
                     if (disconnect) {
                         markSessionRunning(false)
                         stopPotchReceivingAndSave()
-                    } else stopServiceIfIdle()
+                    } else {
+                        bleManager?.setV640SensorMode(desiredV640SensorMode())
+                        stopServiceIfIdle()
+                    }
                 }
             }
             ACTION_UPDATE_MICRO_BPF -> {
@@ -524,6 +530,14 @@ class PotchBleForegroundService : Service() {
             }
         }
         syncAlarmLogging()
+        manager.setV640SensorMode(desiredV640SensorMode())
+        serviceScope.launch {
+            combine(
+                PotchServiceStateHolder.readyStreamingAllowed,
+                alarmPrefs.observeAlarmSet(),
+                ::desiredV640SensorMode
+            ).collect(manager::setV640SensorMode)
+        }
         AlarmLogSessionStore(this).load().filter { it.phase == AlarmLogPhase.POST_ALARM }
             .forEach { PotchPostAlarmStopReceiver.arm(this, it) }
 
@@ -589,6 +603,8 @@ class PotchBleForegroundService : Service() {
 
                 // BLE 상태에 따라 foreground notification 문구 변경
                 val text = when {
+                    state.isNotificationReady && state.v640SensorMode == PotchV640SensorMode.READY_IDLE ->
+                        "Potch 연결됨 · 센서 대기 중"
                     state.isNotificationReady -> "Potch 연결됨 · 데이터 수신 중"
                     state.isReconnecting -> "Potch 재연결 시도 중"
                     state.isScanning -> "Potch 검색 중"
@@ -740,6 +756,16 @@ class PotchBleForegroundService : Service() {
         isStoppingService = false
         updateNotification("Potch 연결 종료 · 알람 기록 대기")
         stopServiceIfIdle()
+    }
+
+    private fun desiredV640SensorMode(
+        allowReadyStreaming: Boolean = PotchServiceStateHolder.readyStreamingAllowed.value,
+        alarmSet: Boolean = alarmPrefs.isAlarmSet()
+    ): PotchV640SensorMode {
+        // Allow measurement before the server session is available and during the post-alarm recording tail.
+        val now = System.currentTimeMillis()
+        val measuringSleep = alarmSet || AlarmLogSessionStore(this).load().any { it.recordsRaw(now) }
+        return PotchV640SensorMode.target(allowReadyStreaming, measuringSleep)
     }
 
     private fun syncAlarmLogging() {

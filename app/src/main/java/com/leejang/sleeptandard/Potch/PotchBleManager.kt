@@ -95,7 +95,8 @@ data class PotchBleState(
 
     // 발견된 Data Characteristic의 Write 지원 여부
     val supportsWrite: Boolean = false,
-    val supportsWriteWithoutResponse: Boolean = false
+    val supportsWriteWithoutResponse: Boolean = false,
+    val v640SensorMode: PotchV640SensorMode? = null
 )
 
 /**
@@ -151,7 +152,6 @@ class PotchBleManager(
          * 타겟 기기로 판단한다.
          */
         private const val TARGET_NAME = "Potch"
-        private const val STOP_READY_STREAM: Byte = 0x12
         /**
          * 요청할 MTU 크기.
          *
@@ -167,11 +167,18 @@ class PotchBleManager(
         private const val GATT_SETUP_TIMEOUT_MS = 15_000L
         private const val BOND_TIMEOUT_MS = 60_000L
         private const val NOTIFICATION_RETRY_DELAY_MS = 350L
+        private const val MODE_COMMAND_RETRY_DELAY_MS = 500L
+        private const val MAX_MODE_COMMAND_ATTEMPTS = 3
     }
 
     // 메인 스레드에서 재연결 딜레이 작업을 실행하기 위한 Handler
     private val reconnectHandler = Handler(Looper.getMainLooper())
     private val gattControlHandler = Handler(Looper.getMainLooper())
+    private var targetV640Mode = PotchV640SensorMode.READY_IDLE
+    private var commandWriteInFlight = false
+    private var pendingV640Command: PotchV640ModeCommand? = null
+    private var modeCommandFailures = 0
+    private val retryV640ModeCommand = Runnable { syncV640SensorMode() }
 
     // 사용자가 직접 연결 해제를 눌렀는지 구분하는 플래그
     private var manualDisconnect = false
@@ -813,14 +820,15 @@ class PotchBleManager(
             _state.update {
                 it.copy(
                     isNotificationReady = true,
+                    v640SensorMode = PotchV640SensorMode.READY_IDLE.takeIf {
+                        v640DeviceAddress == gatt.device.address
+                    },
                     bondState = gatt.device.bondState,
                     lastError = null,
                     lastLog = msg
                 )
             }
-            if (v640DeviceAddress == gatt.device.address) {
-                writeCommand(byteArrayOf(0x20), withoutResponse = !_state.value.supportsWrite)
-            }
+            syncV640SensorMode()
         }
 
         /**
@@ -871,20 +879,37 @@ class PotchBleManager(
         ) = onActiveGatt(gatt) {
             if (characteristic.uuid != CHAR_UUID) return@onActiveGatt
 
-            val message = if (status == BluetoothGatt.GATT_SUCCESS) {
+            val modeCommand = pendingV640Command
+            pendingV640Command = null
+            commandWriteInFlight = false
+            val success = status == BluetoothGatt.GATT_SUCCESS
+            val message = if (success) {
                 "Potch command write completed"
             } else {
                 "Potch command write failed: status=$status"
             }
             dataLogger.logConnectionEvent(
-                event = if (status == BluetoothGatt.GATT_SUCCESS) {
+                event = if (success) {
                     "command_write_success"
                 } else {
                     "command_write_failed"
                 },
-                message = message
+                message = if (modeCommand == null) message else "$message (${modeCommand.name})"
             )
-            if (status == BluetoothGatt.GATT_SUCCESS) log(message) else error(message)
+            if (success) {
+                if (modeCommand != null) {
+                    modeCommandFailures = 0
+                    _state.update { it.copy(v640SensorMode = modeCommand.resultingMode) }
+                }
+                log(message)
+            } else {
+                error(message)
+                if (modeCommand != null && modeCommand == _state.value.v640SensorMode?.transitionTo(targetV640Mode)) {
+                    scheduleV640ModeRetry()
+                    return@onActiveGatt
+                }
+            }
+            syncV640SensorMode()
         }
     }
 
@@ -1189,6 +1214,38 @@ class PotchBleManager(
         }
     }
 
+    internal fun setV640SensorMode(mode: PotchV640SensorMode) {
+        if (targetV640Mode == mode) return
+        targetV640Mode = mode
+        modeCommandFailures = 0
+        gattControlHandler.removeCallbacks(retryV640ModeCommand)
+        syncV640SensorMode()
+    }
+
+    private fun syncV640SensorMode() {
+        val state = _state.value
+        if (!state.isNotificationReady || manualDisconnect || commandWriteInFlight ||
+            modeCommandFailures >= MAX_MODE_COMMAND_ATTEMPTS
+        ) return
+        val command = state.v640SensorMode?.transitionTo(targetV640Mode) ?: return
+        val withoutResponse = !state.supportsWrite ||
+            (!command.preferResponse && state.supportsWriteWithoutResponse)
+        if (writeCommand(byteArrayOf(command.opcode), withoutResponse)) {
+            pendingV640Command = command
+            dataLogger.logConnectionEvent("sensor_mode_requested", "${state.v640SensorMode} -> ${command.resultingMode} (${command.name})")
+        } else {
+            scheduleV640ModeRetry()
+        }
+    }
+
+    private fun scheduleV640ModeRetry() {
+        modeCommandFailures++
+        if (modeCommandFailures < MAX_MODE_COMMAND_ATTEMPTS) {
+            gattControlHandler.removeCallbacks(retryV640ModeCommand)
+            gattControlHandler.postDelayed(retryV640ModeCommand, MODE_COMMAND_RETRY_DELAY_MS)
+        }
+    }
+
     /** Potch 640의 Ready 스트리밍 종료 명령은 특성이 지원하면 Write With Response로 전송한다. */
     @SuppressLint("MissingPermission")
     fun writeCommand(
@@ -1197,6 +1254,10 @@ class PotchBleManager(
     ): Boolean {
         if (payload.isEmpty()) {
             error("Potch command payload is empty")
+            return false
+        }
+        if (commandWriteInFlight) {
+            error("A Potch command write is already in progress")
             return false
         }
 
@@ -1219,7 +1280,7 @@ class PotchBleManager(
         }
 
         val isV640StopReadyStream = v640DeviceAddress == activeGatt.device.address &&
-                payload.size == 1 && payload[0] == STOP_READY_STREAM
+                payload.size == 1 && payload[0] == PotchV640ModeCommand.STOP_READY_STREAM.opcode
         val useWithoutResponse = if (isV640StopReadyStream) {
             characteristic.properties and BluetoothGattCharacteristic.PROPERTY_WRITE == 0
         } else {
@@ -1263,6 +1324,7 @@ class PotchBleManager(
         }
 
         if (started) {
+            commandWriteInFlight = true
             dataLogger.logDebug(
                 TAG,
                 "Potch command write started: bytes=${payload.size}, withoutResponse=$useWithoutResponse",
@@ -1513,6 +1575,10 @@ class PotchBleManager(
             gatt = null
             notifyCharacteristic = null
             notificationSetup = null
+            commandWriteInFlight = false
+            pendingV640Command = null
+            modeCommandFailures = 0
+            gattControlHandler.removeCallbacks(retryV640ModeCommand)
             clearSetupTimeout()
             _state.update {
                 it.copy(
@@ -1520,6 +1586,7 @@ class PotchBleManager(
                     supportsWriteWithoutResponse = false,
                     supportsLedTrigger = false,
                     isNotificationReady = false,
+                    v640SensorMode = null,
                     txPhy = null,
                     rxPhy = null
                 )

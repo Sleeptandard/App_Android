@@ -34,6 +34,7 @@ import androidx.compose.material3.Text
 import com.leejang.sleeptandard.Screen.HomeScreen
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -48,6 +49,9 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -60,6 +64,7 @@ import com.leejang.sleeptandard.ClassFile.Alarm
 import com.leejang.sleeptandard.ClassFile.AlarmScheduler
 import com.leejang.sleeptandard.ClassFile.QnARepository
 import com.leejang.sleeptandard.ClassFile.User
+import com.leejang.sleeptandard.Potch.PotchServiceStateHolder
 import com.leejang.sleeptandard.Prefs.AlarmPreferences
 import com.leejang.sleeptandard.Prefs.UserInfoPreferences
 import com.leejang.sleeptandard.Screen.AccountManagementScreen
@@ -500,6 +505,24 @@ fun AppNav(
 
     val navBackStackEntry by rememberNavController.currentBackStackEntryAsState()   // 최신 스택을 가져옴 (현재 위치한 경로)
     val currentRoute = navBackStackEntry?.destination?.route    // 최신 스택의 route를 가져옴 (현재 위치한 경로)
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val isReadyStreamingScreen = currentRoute == Screen.Home.route ||
+        currentRoute == Screen.Potch.route || currentRoute == Screen.PotchConnection.route
+    DisposableEffect(lifecycle, isReadyStreamingScreen) {
+        val observer = LifecycleEventObserver { owner, _ ->
+            PotchServiceStateHolder.setReadyStreamingAllowed(
+                isReadyStreamingScreen && owner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+            )
+        }
+        lifecycle.addObserver(observer)
+        PotchServiceStateHolder.setReadyStreamingAllowed(
+            isReadyStreamingScreen && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+        )
+        onDispose {
+            lifecycle.removeObserver(observer)
+            PotchServiceStateHolder.setReadyStreamingAllowed(false)
+        }
+    }
     var previousRouteForLog by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(currentRoute) {
