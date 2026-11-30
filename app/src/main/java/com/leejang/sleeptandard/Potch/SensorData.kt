@@ -16,7 +16,8 @@ data class SensorData(
     val ntcRaw: Int,
     val batteryRaw: Int,
     val ppgData: ByteArray,
-    val imuData: ByteArray
+    val imuData: ByteArray,
+    val v640Optical: List<PotchV640Packet.Optical> = emptyList()
 ) {
     val hasValidBatteryAdc: Boolean
         get() = batteryRaw in 1..ADC_MAX_RAW
@@ -74,7 +75,8 @@ data class SensorData(
                 ntcRaw == other.ntcRaw &&
                 batteryRaw == other.batteryRaw &&
                 ppgData.contentEquals(other.ppgData) &&
-                imuData.contentEquals(other.imuData)
+                imuData.contentEquals(other.imuData) &&
+                v640Optical == other.v640Optical
     }
 
     override fun hashCode(): Int {
@@ -86,6 +88,7 @@ data class SensorData(
         result = 31 * result + batteryRaw
         result = 31 * result + ppgData.contentHashCode()
         result = 31 * result + imuData.contentHashCode()
+        result = 31 * result + v640Optical.hashCode()
         return result
     }
 

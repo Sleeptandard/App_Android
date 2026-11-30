@@ -296,6 +296,7 @@ class PotchBleManager(
      * 연결 해제 등에 사용된다.
      */
     private var gatt: BluetoothGatt? = null
+    @Volatile private var v640DeviceAddress: String? = null
 
     /**
      * 스캔으로 발견한 Potch 기기.
@@ -360,6 +361,7 @@ class PotchBleManager(
             // 없으면 advertisement name,
             // 그것도 없으면 "Unknown"으로 처리한다.
             val name = deviceName ?: advertisedName ?: "Unknown"
+            val v640Name = listOf(advertisedName, deviceName).firstOrNull(PotchV640Packet::matchesDeviceName)
 
             val advertisedServices = result.scanRecord?.serviceUuids.orEmpty()
             val hasTargetService = advertisedServices.any { it.uuid == SERVICE_UUID }
@@ -380,13 +382,14 @@ class PotchBleManager(
             // 최신 펌웨어는 Service UUID를 광고하고, 일부 빌드는 기기 이름을 Scan Response에 둔다.
             // 따라서 UUID를 1순위로 사용하고 이름은 구형/캐시 호환 fallback으로만 사용한다.
             if (hasTargetService || nameMatches) {
+                if (v640Name != null) v640DeviceAddress = device.address
                 if (isSelectionScan) {
                     val address = device.address
                     discoveredDeviceObjects[address] = device
 
                     val updatedDevice = DiscoveredPotch(
                         address = address,
-                        name = name,
+                        name = v640Name ?: name,
                         rssi = result.rssi
                     )
                     _state.update { current ->
@@ -540,6 +543,9 @@ class PotchBleManager(
 
                     // 연결된 기기 이름을 가져온다.
                     val name = getDeviceName(gatt.device)
+                    if (PotchV640Packet.matchesDeviceName(name)) v640DeviceAddress = gatt.device.address
+                    val isV640 = v640DeviceAddress == gatt.device.address
+                    if (isV640) dataProcessor.setV640Hardware()
 
                     manualDisconnect = false
                     isReconnecting = false
@@ -558,7 +564,7 @@ class PotchBleManager(
                             isConnecting = false,
                             isScanning = false,
                             isReconnecting = false,
-                            deviceName = name,
+                            deviceName = if (isV640 && !PotchV640Packet.matchesDeviceName(name)) "Potch Dev" else name,
                             deviceAddress = gatt.device.address,
                             isDeviceSelectionRequired = false,
                             discoveredDevices = emptyList(),
@@ -653,9 +659,10 @@ class PotchBleManager(
                 )
             }
 
-            if (status != BluetoothGatt.GATT_SUCCESS || mtu < MIN_REQUIRED_MTU) {
+            val requiredMtu = if (v640DeviceAddress == gatt.device.address) PotchV640Packet.MIN_ACTIVE_MTU else MIN_REQUIRED_MTU
+            if (status != BluetoothGatt.GATT_SUCCESS || mtu < requiredMtu) {
                 val failure =
-                    "Usable MTU negotiation failed: mtu=$mtu, status=$status, required>=$MIN_REQUIRED_MTU"
+                    "Usable MTU negotiation failed: mtu=$mtu, status=$status, required>=$requiredMtu"
                 dataLogger.logConnectionEvent("mtu_too_small", failure)
                 error(failure)
                 gatt.disconnect()
@@ -784,6 +791,11 @@ class PotchBleManager(
                             lastError = null,
                             lastLog = msg
                         )
+                    }
+                    if (gatt === this@PotchBleManager.gatt && v640DeviceAddress == gatt.device.address) {
+                        // A live Android receiving session uses V640 Active notifications.
+                        val withResponse = _state.value.supportsWrite
+                        writeCommand(byteArrayOf(0x20), withoutResponse = !withResponse)
                     }
                 } else {
                     val msg =
@@ -1009,6 +1021,9 @@ class PotchBleManager(
         }
 
         manualDisconnect = false
+        if (_state.value.discoveredDevices.any { it.address == address && PotchV640Packet.matchesDeviceName(it.name) }) {
+            v640DeviceAddress = address
+        }
         targetDevice = device
         isSelectionScan = false
         stopScan()
@@ -1017,7 +1032,7 @@ class PotchBleManager(
     }
 
     @SuppressLint("MissingPermission")
-    fun connectToAddress(address: String): Boolean {
+    fun connectToAddress(address: String, registeredName: String? = null): Boolean {
         val adapter = bluetoothAdapter
         if (adapter == null) {
             error("Bluetooth adapter not available")
@@ -1038,6 +1053,7 @@ class PotchBleManager(
             error("저장된 Potch 식별자가 올바르지 않습니다.")
             return false
         }
+        if (PotchV640Packet.matchesDeviceName(registeredName)) v640DeviceAddress = device.address
 
         manualDisconnect = false
         isSelectionScan = false

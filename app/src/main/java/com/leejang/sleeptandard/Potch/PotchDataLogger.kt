@@ -7,7 +7,6 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.util.Log
 import com.leejang.sleeptandard.backend.RawDataUploadManager
-import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -42,11 +41,19 @@ data class StabilityEpisodeLogRecord(
     val activeBaselines: Map<BaselineMetricType, PersonalBaselineRecord>
 )
 
-/** Potch510 Green PPG/IMU 수신 및 분석 로그를 관리한다. */
+/** Potch BLE 수신 및 분석 로그를 관리한다. */
 class PotchDataLogger(context: Context, private val closedFileExporter: ((File) -> Unit)? = null) {
     private val appContext = context.applicationContext
-    private data class RawOutput(val session: AlarmLogSession, val file: File, val output: BufferedOutputStream)
-    private val rawOutputs = mutableMapOf<String, RawOutput>()
+    private enum class RawFormat(val prefix: String, val headerSize: Int) {
+        LEGACY("potch_packet_raw_data", 0),
+        V640(PotchV640RawLog.FILE_PREFIX, PotchV640RawLog.HEADER_SIZE)
+    }
+
+    private data class RawOutput(val file: File, val stream: FileOutputStream)
+    private class RawSession(var session: AlarmLogSession) {
+        val outputs = mutableMapOf<RawFormat, RawOutput>()
+    }
+    private val rawSessions = mutableMapOf<String, RawSession>()
     private val preferences = appContext.getSharedPreferences("potch_log_files", Context.MODE_PRIVATE)
     private var workingDebugFile: File? = null
     private var workingStabilityEpisodeFile: File? = null
@@ -223,24 +230,13 @@ class PotchDataLogger(context: Context, private val closedFileExporter: ((File) 
     @Synchronized
     fun syncAlarmFiles(sessions: List<AlarmLogSession>, nowMillis: Long = System.currentTimeMillis()) {
         val desiredRaw = sessions.filter { it.recordsRaw(nowMillis) }.associateBy { it.id }
-        rawOutputs.keys.toList().filter { it !in desiredRaw }.forEach { id ->
-            rawOutputs.remove(id)?.let { it.output.close(); exportClosed(it.file) }
+        val stopped = rawSessions.keys - desiredRaw.keys
+        for (id in stopped) {
+            val current = rawSessions.remove(id) ?: continue
+            finishRawFiles(current.session, current.outputs)
         }
         desiredRaw.forEach { (id, session) ->
-            val existing = rawOutputs[id]
-            if (existing != null) {
-                rawOutputs[id] = existing.copy(session = session)
-            } else {
-                val file = alarmFile(session, "potch_packet_raw_data", "bin")
-                // Append to the recovered session; each record retains its original phone timestamp.
-                // A killed process can leave a partial final record; retain every complete 150-byte record.
-                if (file.exists() && file.length() % RAW_RECORD_SIZE_BYTES != 0L) {
-                    RandomAccessFile(file, "rw").use { raw ->
-                        raw.setLength(raw.length() / RAW_RECORD_SIZE_BYTES * RAW_RECORD_SIZE_BYTES)
-                    }
-                }
-                rawOutputs[id] = RawOutput(session, file, FileOutputStream(file, true).buffered())
-            }
+            rawSessions.getOrPut(id) { RawSession(session) }.session = session
         }
         val desiredStability = sessions.lastOrNull { it.recordsStability }
         if (stabilityLogSession?.id != desiredStability?.id) {
@@ -253,7 +249,7 @@ class PotchDataLogger(context: Context, private val closedFileExporter: ((File) 
         }
         // Closed/expired sessions may have been restored with no in-memory file handles.
         sessions.forEach { session ->
-            if (!session.recordsRaw(nowMillis)) exportClosed(alarmFile(session, "potch_packet_raw_data", "bin"))
+            if (!session.recordsRaw(nowMillis) && session.id !in stopped) finishRawFiles(session)
             if (!session.recordsStability) exportClosed(alarmFile(session, "potch_stability_episode_log", "csv"))
         }
     }
@@ -277,7 +273,7 @@ class PotchDataLogger(context: Context, private val closedFileExporter: ((File) 
      */
     @Synchronized
     fun logRawPacket(phoneTimeMillis: Long, rawPacket: ByteArray) {
-        if (rawOutputs.isEmpty()) return
+        if (rawSessions.isEmpty()) return
         if (rawPacket.size != PACKET_SIZE_BYTES) {
             workingDebugFile?.appendText(
                 "${phoneTime(phoneTimeMillis)} W/PotchDataLogger: " +
@@ -288,26 +284,65 @@ class PotchDataLogger(context: Context, private val closedFileExporter: ((File) 
             return
         }
 
-        runCatching {
-            val record = ByteArray(RAW_RECORD_SIZE_BYTES)
-            for (byteIndex in 0 until PHONE_TIME_SIZE_BYTES) {
-                record[byteIndex] =
-                    ((phoneTimeMillis ushr (byteIndex * 8)) and 0xFFL).toByte()
-            }
-            rawPacket.copyInto(record, destinationOffset = PHONE_TIME_SIZE_BYTES)
+        val record = ByteArray(RAW_RECORD_SIZE_BYTES)
+        for (byteIndex in 0 until PHONE_TIME_SIZE_BYTES) {
+            record[byteIndex] = (phoneTimeMillis ushr (byteIndex * 8)).toByte()
+        }
+        rawPacket.copyInto(record, destinationOffset = PHONE_TIME_SIZE_BYTES)
+        writeRawRecord(phoneTimeMillis, RawFormat.LEGACY, record)
+    }
 
-            rawOutputs.values.forEach { raw ->
-                if (raw.session.recordsRaw(phoneTimeMillis)) {
-                    raw.output.write(record)
-                    raw.output.flush()
+    @Synchronized
+    internal fun logV640RawPacket(phoneTimeMillis: Long, rawPacket: ByteArray) {
+        if (rawSessions.isEmpty()) return
+        val record = PotchV640RawLog.encodeRecord(phoneTimeMillis, rawPacket) ?: return
+        writeRawRecord(phoneTimeMillis, RawFormat.V640, record)
+    }
+
+    private fun writeRawRecord(phoneTimeMillis: Long, format: RawFormat, record: ByteArray) {
+        for (raw in rawSessions.values) {
+            if (!raw.session.recordsRaw(phoneTimeMillis)) continue
+            runCatching {
+                // The first packet determines which format this alarm needs.
+                val output = raw.outputs.getOrPut(format) {
+                    val file = alarmFile(raw.session, format.prefix, "bin")
+                    check(!PotchLogExporter.isClosed(appContext, file.name)) { "Raw log already closed: ${file.name}" }
+                    prepareRawFile(file, format)
+                    RawOutput(file, FileOutputStream(file, true))
+                }
+                output.stream.write(record)
+            }.onFailure { error ->
+                raw.outputs.remove(format)?.let { runCatching { it.stream.close() } }
+                logDebug("PotchDataLogger", "${format.name} raw packet 기록 실패: ${error.message}", "E")
+            }
+        }
+    }
+
+    private fun prepareRawFile(file: File, format: RawFormat) {
+        when (format) {
+            RawFormat.V640 -> PotchV640RawLog.prepareForAppend(file)
+            RawFormat.LEGACY -> {
+                val length = file.length()
+                val completeLength = length / RAW_RECORD_SIZE_BYTES * RAW_RECORD_SIZE_BYTES
+                if (completeLength != length) {
+                    RandomAccessFile(file, "rw").use { it.setLength(completeLength) }
                 }
             }
-        }.onFailure { error ->
-            workingDebugFile?.appendText(
-                "${phoneTime(System.currentTimeMillis())} E/PotchDataLogger: " +
-                        "raw packet binary 기록 실패: ${error.message}\n",
-                Charsets.UTF_8
-            )
+        }
+    }
+
+    private fun finishRawFiles(session: AlarmLogSession, outputs: Map<RawFormat, RawOutput> = emptyMap()) {
+        for (format in RawFormat.entries) {
+            val output = outputs[format]
+            val file = output?.file ?: alarmFile(session, format.prefix, "bin")
+            runCatching {
+                output?.stream?.close()
+                if (!file.isFile || PotchLogExporter.isClosed(appContext, file.name)) return@runCatching
+                if (output == null) prepareRawFile(file, format)
+                if (file.length() > format.headerSize) exportClosed(file)
+            }.onFailure { error ->
+                logDebug("PotchDataLogger", "${format.name} raw log 종료 실패: ${error.message}", "E")
+            }
         }
     }
 
@@ -457,15 +492,19 @@ class PotchDataLogger(context: Context, private val closedFileExporter: ((File) 
         return lastSavedFilePath
     }
 
-    fun getWorkingLogPath(): String? = rawOutputs.values.lastOrNull()?.file?.absolutePath
+    @Synchronized
+    fun getWorkingLogPath(): String? =
+        rawSessions.values.lastOrNull()?.outputs?.values?.lastOrNull()?.file?.absolutePath
     fun getWorkingDebugLogPath(): String? = workingDebugFile?.absolutePath
     fun getWorkingStabilityEpisodeLogPath(): String? =
         workingStabilityEpisodeFile?.absolutePath
 
     @Synchronized
     fun closeHandlesForRecovery() {
-        rawOutputs.values.forEach { runCatching { it.output.close() } }
-        rawOutputs.clear()
+        rawSessions.values.forEach { raw ->
+            raw.outputs.values.forEach { runCatching { it.stream.close() } }
+        }
+        rawSessions.clear()
         // Persistent identities remain: a service restart appends to these same files.
     }
 
@@ -474,7 +513,7 @@ class PotchDataLogger(context: Context, private val closedFileExporter: ((File) 
         lastSavedFilePath = file.absolutePath
         closedFileExporter?.invoke(file) ?: run {
             PotchLogExporter.enqueue(appContext, file.name)
-            if (file.name.startsWith("potch_packet_raw_data_") && file.extension == "bin") {
+            if (file.name.startsWith("${RawFormat.LEGACY.prefix}_") && file.extension == "bin") {
                 RawDataUploadManager.enqueue(appContext, file)
             }
         }

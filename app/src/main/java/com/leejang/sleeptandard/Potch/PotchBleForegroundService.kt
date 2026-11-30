@@ -11,6 +11,7 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -30,6 +31,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import androidx.core.content.edit
 import java.util.UUID
@@ -206,7 +209,7 @@ class PotchBleForegroundService : Service() {
     private var dataProcessor: PotchDataProcessor? = null
 
     /** 안정점수, 안정 episode, 개인 기준선 생명주기를 관리한다. */
-    private var stabilityCalculator: PotchStabilityCalculator? = null
+    private var stabilityCalculator: PotchStabilitySessions? = null
 
     /**
      * 실제 BLE 스캔, 연결, GATT, notify 구독, 재연결을 담당하는 객체.
@@ -483,13 +486,7 @@ class PotchBleForegroundService : Service() {
         val logger = PotchDataLogger(applicationContext)
 
         // 안정 episode 후보와 개인 기준선을 앱 내부 SQLite에 저장한다.
-        val stableCandidateTable = StableCandidateTable(applicationContext)
-        val personalBaselineTable = PersonalBaselineTable(applicationContext)
-        val stability = PotchStabilityCalculator(
-            stableCandidateTable = stableCandidateTable,
-            personalBaselineTable = personalBaselineTable,
-            dataLogger = logger
-        )
+        val stability = PotchStabilitySessions(applicationContext, logger)
 
         // BLE raw byte를 SensorData로 파싱하고 안정점수 계산기로 전달한다.
         val processor = PotchDataProcessor(
@@ -514,6 +511,16 @@ class PotchBleForegroundService : Service() {
         dataProcessor = processor
         stabilityCalculator = stability
         bleManager = manager
+        serviceScope.launch(Dispatchers.Default) {
+            var nextTick = SystemClock.elapsedRealtime() + 1_000L
+            while (isActive) {
+                delay((nextTick - SystemClock.elapsedRealtime()).coerceAtLeast(1L))
+                processor.processV640Tick()
+                val now = SystemClock.elapsedRealtime()
+                nextTick += 1_000L
+                if (nextTick <= now) nextTick = now + 1_000L
+            }
+        }
         syncAlarmLogging()
         AlarmLogSessionStore(this).load().filter { it.phase == AlarmLogPhase.POST_ALARM }
             .forEach { PotchPostAlarmStopReceiver.arm(this, it) }
@@ -700,7 +707,9 @@ class PotchBleForegroundService : Service() {
         } else if (useRegisteredDevice) {
             val registeredAddress = getRegisteredPotchAddress()
             if (!registeredAddress.isNullOrBlank()) {
-                val started = bleManager?.connectToAddress(registeredAddress) ?: false
+                val registeredName = getSharedPreferences("potch_service", MODE_PRIVATE)
+                    .getString("registered_potch_name", null)
+                val started = bleManager?.connectToAddress(registeredAddress, registeredName) ?: false
                 if (started) return
                 clearRegisteredPotch()
             }

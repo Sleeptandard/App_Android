@@ -159,9 +159,14 @@ internal object PotchStabilitySchema {
     """
 }
 
-internal class PotchStabilityDbHelper(context: Context) : SQLiteOpenHelper(
+enum class PotchBaselineSource(internal val databaseName: String) {
+    PPG(PotchStabilitySchema.DATABASE_NAME),
+    ECG_RESP("potch_v640_stability.db")
+}
+
+internal class PotchStabilityDbHelper(context: Context, databaseName: String) : SQLiteOpenHelper(
     context.applicationContext,
-    PotchStabilitySchema.DATABASE_NAME,
+    databaseName,
     null,
     PotchStabilitySchema.DATABASE_VERSION
 ) {
@@ -208,12 +213,14 @@ internal class PotchStabilityDbHelper(context: Context) : SQLiteOpenHelper(
 }
 
 internal object PotchStabilityDatabaseProvider {
-    @Volatile
-    private var instance: PotchStabilityDbHelper? = null
+    private val instances = mutableMapOf<String, PotchStabilityDbHelper>()
 
-    fun get(context: Context): PotchStabilityDbHelper {
-        return instance ?: synchronized(this) {
-            instance ?: PotchStabilityDbHelper(context).also { instance = it }
+    @Synchronized
+    fun get(context: Context, source: PotchBaselineSource): PotchStabilityDbHelper {
+        val appContext = context.applicationContext
+        val path = appContext.getDatabasePath(source.databaseName).absolutePath
+        return instances.getOrPut(path) {
+            PotchStabilityDbHelper(appContext, source.databaseName)
         }
     }
 }
@@ -226,8 +233,8 @@ internal object PotchStabilityDatabaseProvider {
  * - 최근 90일, 최대 300개 제한을 적용한다.
  * - 개인 기준선 재계산 시 지표별 유효 값을 읽어 온다.
  */
-class StableCandidateTable(context: Context) {
-    private val helper = PotchStabilityDatabaseProvider.get(context)
+class StableCandidateTable(context: Context, source: PotchBaselineSource = PotchBaselineSource.PPG) {
+    private val helper = PotchStabilityDatabaseProvider.get(context, source)
 
     @Synchronized
     fun insertAll(records: List<StableCandidateRecord>): List<Long> {

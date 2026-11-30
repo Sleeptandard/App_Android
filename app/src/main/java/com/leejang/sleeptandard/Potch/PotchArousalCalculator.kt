@@ -638,6 +638,13 @@ data class RrvCalculationBundle(
     val selected: RrvResult?
 )
 
+internal data class V640RespirationInput(
+    val elapsed: Double,
+    val rr: Double?,
+    val quality: Double,
+    val intervals: List<V640BreathInterval>
+)
+
 /** Green PPG 단일 채널. */
 enum class PpgRespirationChannel {
     GREEN
@@ -1012,6 +1019,7 @@ enum class RrFusionSource {
     GREEN_PPG_ONLY,
     IMU_PREFERRED_DISAGREE,
     GREEN_PPG_PREFERRED_DISAGREE,
+    ECG_RESP,
     NONE
 }
 
@@ -1056,6 +1064,7 @@ data class RespiratoryRateArousalResult(
 enum class RrvSource {
     IMU,
     GREEN_PPG,
+    ECG_RESP,
     NONE
 }
 
@@ -1438,6 +1447,33 @@ class PotchArousalCalculator(
             message = "합산 PPG 심박 신호 수집 중"
         ),
         analysisSegmentId: Long = currentAnalysisSegmentId
+    ): ArousalState = processWithRespiration(
+        sensorData, heartRateEstimate, heartRateSignalStatus, analysisSegmentId, null
+    )
+
+    internal fun processV640Burst(
+        sensorData: SensorData,
+        heartRateEstimate: HeartRateEstimate?,
+        heartRateStatus: MetricCalculationStatus,
+        analysisSegmentId: Long,
+        respiration: V640RespirationInput
+    ): ArousalState {
+        // Preserve the time coordinates used by the existing HRV windows and interpolator.
+        val estimate = heartRateEstimate?.let { ecg ->
+            ecg.copy(ibiIntervals = ecg.ibiIntervals.map { interval ->
+                val position = interval.endSamplePosition / 250.0 * config.ppgSampleRateHz
+                interval.copy(endSampleIndex = position.toLong(), endSamplePosition = position)
+            })
+        }
+        return processWithRespiration(sensorData, estimate, heartRateStatus, analysisSegmentId, respiration)
+    }
+
+    private fun processWithRespiration(
+        sensorData: SensorData,
+        heartRateEstimate: HeartRateEstimate?,
+        heartRateSignalStatus: MetricCalculationStatus,
+        analysisSegmentId: Long,
+        v640Respiration: V640RespirationInput?
     ): ArousalState {
         // 호출자가 segment 변경 알림을 먼저 주지 않았더라도 안전하게 경계를 적용한다.
         if (analysisSegmentId != currentAnalysisSegmentId) {
@@ -1456,8 +1492,20 @@ class PotchArousalCalculator(
         expireStaleMetricBuffers(nowMillis)
         trimMetricBuffersNow(nowMillis)
 
-        appendPpg(sensorData.ppgData)
-        val imuAppendResult = appendImu(sensorData.imuData)
+        val imuAppendResult = if (v640Respiration == null) {
+            appendPpg(sensorData.ppgData)
+            appendImu(sensorData.imuData)
+        } else {
+            for (packet in sensorData.v640Optical) appendGreenPpg(packet.green)
+            val packets = sensorData.v640Optical
+            val imu = ByteArray(packets.sumOf { it.imu.size })
+            var offset = 0
+            for (packet in packets) {
+                packet.imu.copyInto(imu, offset)
+                offset += packet.imu.size
+            }
+            appendImu(imu, stride = 6, lsbPerG = PotchV640Packet.IMU_LSB_PER_G)
+        }
         appendTemperature(nowMillis, sensorData.ntcCelsius)
 
         if (heartRateEstimate != null) {
@@ -1471,25 +1519,34 @@ class PotchArousalCalculator(
                 acceptedAtMillis = nowMillis
             )
 
-            appendPpgLowerEnvelopeSamples(
-                samples = heartRateEstimate.lowerEnvelopeSamples,
-                replaceFromSamplePosition =
-                    heartRateEstimate.lowerEnvelopeReplacementStartSamplePosition
-            )
+            if (v640Respiration == null) {
+                appendPpgLowerEnvelopeSamples(
+                    samples = heartRateEstimate.lowerEnvelopeSamples,
+                    replaceFromSamplePosition =
+                        heartRateEstimate.lowerEnvelopeReplacementStartSamplePosition
+                )
+            }
         }
 
         val microMovement = calculateMicroMovement()
 
-        // 최종 RR/RRV는 HR-used peak 사이 raw PPG lower envelope만 사용한다.
-        // 기존 direct PPG/IMU 호흡 검출 함수는 진단/회귀 비교 API로 남겨 둔다.
-        val ppgRespiration = calculatePpgLowerEnvelopeRespiration()
+        val ppgRespiration = if (v640Respiration == null) calculatePpgLowerEnvelopeRespiration() else null
         val imuRespiration: ImuRespirationResult? = null
 
-        val rrFusionBase = fuseRespiration(
-            ppg = ppgRespiration,
-            imu = imuRespiration
-        )
-        val rrFusion = rrFusionBase.copy(
+        val rrFusion = if (v640Respiration != null) {
+            val rr = v640Respiration.rr?.takeIf(::isValidRr)
+            RrFusionResult(
+                rrBpm = rr,
+                source = if (rr != null) RrFusionSource.ECG_RESP else RrFusionSource.NONE,
+                ppgRrBpm = null,
+                imuRrBpm = null,
+                ppgQuality = null,
+                imuQuality = null,
+                diffBpm = null,
+                confidence = if (rr != null) v640Respiration.quality else 0.0,
+                log = "RR source: ADS1292R impedance/EDR"
+            )
+        } else fuseRespiration(ppgRespiration, imuRespiration).copy(
             log = if (ppgRespiration != null) {
                 "RR source: HR raw-PPG lower-envelope · " +
                         "${config.ppgEnvelopeSampleRateHz.toInt()}Hz · positive crest · " +
@@ -1513,16 +1570,28 @@ class PotchArousalCalculator(
 
         val rrArousalResult = calculateRespiratoryRateArousal(rrFusion)
 
-        // 현재 45초 창에서 새로 나타난 interval만 source별 3분 RRV buffer에 누적한다.
-        appendRespirationIntervalsForRrv(
-            ppg = ppgRespiration,
-            imu = imuRespiration
-        )
-        trimRespirationVariabilityBuffers()
-
-        val rrvBundle = calculateRrvRmssd(
-            rrFusion = rrFusion
-        )
+        val rrvBundle = if (v640Respiration == null) {
+            appendRespirationIntervalsForRrv(ppgRespiration, imuRespiration)
+            trimRespirationVariabilityBuffers()
+            calculateRrvRmssd(rrFusion)
+        } else {
+            val intervals = v640Respiration.intervals
+                .filter { it.end >= v640Respiration.elapsed - config.rrvWindowSeconds }
+                .map {
+                    BufferedRespirationInterval(
+                        RespirationInterval(
+                            it.seconds, (it.start * 10.0).roundToLong(), (it.end * 10.0).roundToLong(),
+                            currentAnalysisSegmentId, it.continuity.toLong()
+                        ),
+                        it.quality
+                    )
+                }
+            RrvCalculationBundle(
+                ppg = null,
+                imu = null,
+                selected = if (rrFinal != null) buildRrvResultFromIntervals(RrvSource.ECG_RESP, intervals) else null
+            )
+        }
         val rrvResult = rrvBundle.selected
 
         val heartRateIsFresh = isFresh(
@@ -1626,7 +1695,12 @@ class PotchArousalCalculator(
             temperature = temperatureEvidence
         )
 
-        val rrCalculationStatus = buildRrCalculationStatus(rrFusion)
+        val rrCalculationStatus = if (v640Respiration != null && rrFinal == null) {
+            MetricCalculationStatus(
+                state = if (v640Respiration.elapsed < 60.0) MetricCalculationState.COLLECTING else MetricCalculationState.REJECTED,
+                message = "V640 ADS1292R 호흡 신호 수집 또는 유효 신호 대기 중"
+            )
+        } else buildRrCalculationStatus(rrFusion)
 
         val rrvCalculationStatus = buildRrvCalculationStatus(
             result = rrvResult,
@@ -2536,8 +2610,10 @@ class PotchArousalCalculator(
 
     /** Potch510 Green PPG uint16 LE samples를 단일 rolling buffer에 저장한다. */
     private fun appendPpg(ppgData: ByteArray) {
-        val greenSamples = extractGreenSamples(ppgData)
+        appendGreenPpg(extractGreenSamples(ppgData))
+    }
 
+    private fun appendGreenPpg(greenSamples: IntArray) {
         for (green in greenSamples) {
             greenPpgBuffer.add(green.toDouble())
             if (greenPpgBuffer.size > maxPpgSamples) greenPpgBuffer.removeFirst()
@@ -2550,20 +2626,24 @@ class PotchArousalCalculator(
      * Potch510 IMU 6축 sample(12B)에서 앞의 가속도 XYZ를 g-magnitude로 변환한다.
      * 뒤의 gyro XYZ는 현재 각성도 계산에는 사용하지 않지만 packet 정렬을 위해 건너뛴다.
      */
-    private fun appendImu(imuData: ByteArray): ImuAppendResult {
+    private fun appendImu(
+        imuData: ByteArray,
+        stride: Int = 12,
+        lsbPerG: Double = config.imuLsbPerG
+    ): ImuAppendResult {
         var twitchDetected = false
         var maxAxisDeltaG: Double? = null
 
-        for (i in imuData.indices step 12) {
-            if (i + 11 >= imuData.size) break
+        for (i in imuData.indices step stride) {
+            if (i + stride > imuData.size) break
 
             val xRaw = readInt16LE(imuData, i)
             val yRaw = readInt16LE(imuData, i + 2)
             val zRaw = readInt16LE(imuData, i + 4)
 
-            val xG = xRaw / config.imuLsbPerG
-            val yG = yRaw / config.imuLsbPerG
-            val zG = zRaw / config.imuLsbPerG
+            val xG = xRaw / lsbPerG
+            val yG = yRaw / lsbPerG
+            val zG = zRaw / lsbPerG
 
             previousImuAccelerationG?.let { previous ->
                 val axisDelta = maxOf(
@@ -5674,20 +5754,20 @@ class PotchArousalCalculator(
             when (source) {
                 RrvSource.GREEN_PPG -> ppgRrvIntervalBuffer
                 RrvSource.IMU -> imuRrvIntervalBuffer
-                RrvSource.NONE -> return 0
+                RrvSource.ECG_RESP, RrvSource.NONE -> return 0
             }
 
         var lastAcceptedEnd =
             when (source) {
                 RrvSource.GREEN_PPG -> lastAcceptedPpgRrvEndSamplePosition
                 RrvSource.IMU -> lastAcceptedImuRrvEndSamplePosition
-                RrvSource.NONE -> Long.MAX_VALUE
+                RrvSource.ECG_RESP, RrvSource.NONE -> Long.MAX_VALUE
             }
 
         val sourceSampleRateHz = when (source) {
             RrvSource.GREEN_PPG -> config.ppgSampleRateHz
             RrvSource.IMU -> config.imuSampleRateHz
-            RrvSource.NONE -> return 0
+            RrvSource.ECG_RESP, RrvSource.NONE -> return 0
         }
 
         // 같은 peak를 rolling window에서 몇 sample 다르게 다시 찾는 경우를 중복으로 보지 않는다.
@@ -5748,7 +5828,7 @@ class PotchArousalCalculator(
                 lastAcceptedPpgRrvEndSamplePosition = lastAcceptedEnd
             RrvSource.IMU ->
                 lastAcceptedImuRrvEndSamplePosition = lastAcceptedEnd
-            RrvSource.NONE -> Unit
+            RrvSource.ECG_RESP, RrvSource.NONE -> Unit
         }
 
         return acceptedCount
@@ -5838,7 +5918,7 @@ class PotchArousalCalculator(
                 }
 
                 // 현재 프레임에서 RR 자체가 유효하지 않으면 오래된 RRV를 재사용하지 않는다.
-                RrFusionSource.NONE -> null
+                RrFusionSource.ECG_RESP, RrFusionSource.NONE -> null
             }
 
         return RrvCalculationBundle(

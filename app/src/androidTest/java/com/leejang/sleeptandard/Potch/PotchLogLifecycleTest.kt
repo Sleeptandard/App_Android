@@ -74,6 +74,7 @@ class PotchLogLifecycleTest {
         val logger = logger()
         logger.syncAlarmFiles(listOf(session), 1_000L)
         logger.startBleLogging()
+        logger.logRawPacket(1_100L, packet)
         val raw = logger.getWorkingLogPath()
         val stability = logger.getWorkingStabilityEpisodeLogPath()
         logger.stopBleAndSave("test manual stop")
@@ -87,6 +88,7 @@ class PotchLogLifecycleTest {
         val logger = logger()
         logger.syncAlarmFiles(listOf(session), 1_000L)
         logger.startBleLogging()
+        logger.logRawPacket(1_100L, packet)
         val canceled = session.copy(phase = AlarmLogPhase.CLOSED)
         logger.syncAlarmFiles(listOf(canceled), 2_000L)
         assertNull(logger.getWorkingLogPath())
@@ -108,10 +110,13 @@ class PotchLogLifecycleTest {
 
     @Test fun sessionMetadataAndStabilityIdentitySurviveRecreation() {
         val store = AlarmLogSessionStore(context)
-        val active = store.schedule(1, System.currentTimeMillis() + 3_600_000L).last()
+        val now = System.currentTimeMillis()
+        val active = store.bindServerSession(1, now + 3_600_000L, UUID.randomUUID().toString(), now).last()
         val first = logger()
         first.syncAlarmFiles(listOf(active))
         val path = first.getWorkingStabilityEpisodeLogPath()
+        first.logRawPacket(active.startedAtMillis, packet)
+        val rawPath = first.getWorkingLogPath()
         first.closeHandlesForRecovery()
         store.ring(active.alarmId, active.targetTimeMillis)
         val dismissed = store.dismiss(active.id)!!
@@ -121,7 +126,8 @@ class PotchLogLifecycleTest {
         restored.syncAlarmFiles(listOf(dismissed))
         assertNull(restored.getWorkingStabilityEpisodeLogPath())
         assertTrue(File(path!!).name in exported)
-        assertNotNull(restored.getWorkingLogPath())
+        restored.logRawPacket(dismissed.stabilityStopAtMillis, packet)
+        assertEquals(rawPath, restored.getWorkingLogPath())
     }
 
     @Test fun recoveryDropsOnlyIncompleteTrailingRecord() {
@@ -141,6 +147,7 @@ class PotchLogLifecycleTest {
     @Test fun dismissClosesStabilityAndOldDeadlineDoesNotCloseNewRawFile() {
         val logger = logger()
         logger.syncAlarmFiles(listOf(session), 1_000L)
+        logger.logRawPacket(1_100L, packet)
         val originalRaw = File(logger.getWorkingLogPath()!!)
         val tail = session.copy(phase = AlarmLogPhase.RINGING).dismiss(2_000L)
         logger.syncAlarmFiles(listOf(tail), 2_000L)
@@ -149,12 +156,91 @@ class PotchLogLifecycleTest {
         val next = AlarmLogSession("next-test", 1, 1_500_000L, 3_000L)
         logger.syncAlarmFiles(listOf(tail, next), 3_000L)
         logger.logRawPacket(4_000L, packet)
-        assertEquals(150L, originalRaw.length())
+        assertEquals(300L, originalRaw.length())
         logger.logRawPacket(tail.rawStopAtMillis, packet)
-        assertEquals(150L, originalRaw.length())
+        assertEquals(300L, originalRaw.length())
         logger.syncAlarmFiles(listOf(tail, next), tail.rawStopAtMillis)
         assertTrue(originalRaw.name in exported)
         assertEquals(300L, File(logger.getWorkingLogPath()!!).length())
         assertNotNull(logger.getWorkingStabilityEpisodeLogPath())
+    }
+
+    @Test fun v640PacketsShareOneTaggedFileAndFollowTheAlarmTail() {
+        val logger = logger()
+        logger.syncAlarmFiles(listOf(session), 1_000L)
+        assertNull(logger.getWorkingLogPath())
+        val processor = PotchDataProcessor(dataLogger = logger, elapsedRealtime = { 0L })
+        processor.processIncomingData(v640Packet(0x5B, 54))
+        processor.processIncomingData(v640Packet(0x6F, 163))
+        processor.processIncomingData(v640Packet(0x5A, 190).apply { this[10] = 1 })
+        assertNull(logger.getWorkingLogPath())
+
+        val ppg = v640Packet(0x5A, 190)
+        val ecg = v640Packet(0x6E, 163)
+        processor.processIncomingData(ppg)
+        val raw = File(requireNotNull(logger.getWorkingLogPath()))
+        assertTrue(raw.name.startsWith("potch640_raw_"))
+
+        val now = System.currentTimeMillis()
+        val tail = session.copy(phase = AlarmLogPhase.RINGING).dismiss(now)
+        logger.syncAlarmFiles(listOf(tail), now)
+        assertFalse(raw.name in exported)
+        logger.logV640RawPacket(tail.rawStopAtMillis - 1L, ecg)
+        logger.logV640RawPacket(tail.rawStopAtMillis, ecg)
+        logger.syncAlarmFiles(listOf(tail), tail.rawStopAtMillis)
+        assertTrue(raw.name in exported)
+        assertFalse(raw.parentFile!!.listFiles().orEmpty().any { it.name.startsWith("potch_packet_raw_data_") })
+
+        val contents = ByteBuffer.wrap(raw.readBytes()).order(ByteOrder.LITTLE_ENDIAN)
+        assertArrayEquals(byteArrayOf(0x50, 0x36, 0x34, 0x30, 1, 0, 0, 0), ByteArray(8).also(contents::get))
+        assertTrue(contents.long in session.startedAtMillis..now)
+        assertEquals(190, contents.short.toInt())
+        assertArrayEquals(ppg, ByteArray(190).also(contents::get))
+        assertEquals(tail.rawStopAtMillis - 1L, contents.long)
+        assertEquals(163, contents.short.toInt())
+        assertArrayEquals(ecg, ByteArray(163).also(contents::get))
+        assertFalse(contents.hasRemaining())
+    }
+
+    @Test fun mixedHardwareSeparatesLegacyAndV640FilesAcrossRecovery() {
+        val first = logger()
+        first.syncAlarmFiles(listOf(session), 1_000L)
+        first.logRawPacket(2_000L, packet)
+        val raw510 = File(requireNotNull(first.getWorkingLogPath()))
+        val ecg = v640Packet(0x6E, 163)
+        first.logV640RawPacket(2_100L, ecg)
+        val raw640 = File(requireNotNull(first.getWorkingLogPath()))
+        first.closeHandlesForRecovery()
+        val ppg = v640Packet(0x5A, 190)
+        val record = requireNotNull(PotchV640RawLog.encodeRecord(3_000L, ppg))
+        raw640.appendBytes(record.copyOf(50))
+
+        val second = logger()
+        second.syncAlarmFiles(listOf(session), 3_000L)
+        second.logRawPacket(3_000L, packet)
+        second.logV640RawPacket(3_000L, ppg)
+        assertEquals(raw640.absolutePath, second.getWorkingLogPath())
+        assertEquals(300L, raw510.length())
+        assertEquals(381L, raw640.length())
+        assertArrayEquals(record, raw640.readBytes().takeLast(record.size).toByteArray())
+        second.syncAlarmFiles(listOf(session.copy(phase = AlarmLogPhase.CLOSED)), 4_000L)
+        assertTrue(raw510.name in exported)
+        assertTrue(raw640.name in exported)
+    }
+
+    private fun v640Packet(type: Int, size: Int): ByteArray {
+        val data = ByteArray(size)
+        data[0] = 0xA5.toByte()
+        data[1] = type.toByte()
+        var crc = 0xFFFF
+        for (i in 0 until size - 2) {
+            for (bit in 7 downTo 0) {
+                val feedback = (crc ushr 15) xor ((data[i].toInt() ushr bit) and 1)
+                crc = ((crc shl 1) and 0xFFFF) xor (feedback * 0x1021)
+            }
+        }
+        data[size - 2] = crc.toByte()
+        data[size - 1] = (crc ushr 8).toByte()
+        return data
     }
 }
