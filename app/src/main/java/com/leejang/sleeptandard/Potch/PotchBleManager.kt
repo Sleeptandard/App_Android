@@ -172,6 +172,9 @@ class PotchBleManager(
         private const val NOTIFICATION_RETRY_DELAY_MS = 350L
         private const val MODE_COMMAND_RETRY_DELAY_MS = 500L
         private const val MAX_MODE_COMMAND_ATTEMPTS = 3
+        private const val FACTORY_UNPAIR_OPCODE = 0xFF
+        private const val UNPAIR_WRITE_TIMEOUT_MS = 3_000L
+        private const val UNPAIR_DISCONNECT_DELAY_MS = 150L
     }
 
     // 메인 스레드에서 스캔과 연결 준비 타임아웃을 관리한다.
@@ -182,6 +185,18 @@ class PotchBleManager(
     private var pendingV640Command: PotchV640ModeCommand? = null
     private var modeCommandFailures = 0
     private val retryV640ModeCommand = Runnable { syncV640SensorMode() }
+    private class UnpairRequest(val onResult: (PotchUnpairState) -> Unit) {
+        var write: PotchUnpairWrite? = null
+    }
+    private var unpairRequest: UnpairRequest? = null
+    private val unpairTimeout = Runnable {
+        val request = unpairRequest ?: return@Runnable
+        finishUnpair(request.write?.resultOnTimeout ?: PotchUnpairState.FAILED)
+    }
+    private val unpairGracePeriod = Runnable {
+        val write = unpairRequest?.write ?: return@Runnable
+        finishUnpair(write.resultOnDisconnect)
+    }
 
     // 사용자가 직접 연결 해제를 눌렀는지 구분하는 플래그
     private var manualDisconnect = false
@@ -788,6 +803,18 @@ class PotchBleManager(
             pendingV640Command = null
             commandWriteInFlight = false
             val success = status == BluetoothGatt.GATT_SUCCESS
+            val unpair = unpairRequest
+            val unpairWrite = unpair?.write
+            if (unpairWrite != null) {
+                unpairWrite.onWriteResult(success)
+                dataLogger.logConnectionEvent("unpair_write_result", "status=$status")
+                gattControlHandler.removeCallbacks(unpairGracePeriod)
+                if (success) {
+                    gattControlHandler.removeCallbacks(unpairTimeout)
+                    gattControlHandler.postDelayed(unpairGracePeriod, UNPAIR_DISCONNECT_DELAY_MS)
+                }
+                return@onActiveGatt
+            }
             val message = if (success) {
                 "Potch command write completed"
             } else {
@@ -809,12 +836,13 @@ class PotchBleManager(
                 log(message)
             } else {
                 error(message)
-                if (modeCommand != null && modeCommand == _state.value.v640SensorMode?.transitionTo(targetV640Mode)) {
+                if (unpair == null && modeCommand != null &&
+                    modeCommand == _state.value.v640SensorMode?.transitionTo(targetV640Mode)) {
                     scheduleV640ModeRetry()
                     return@onActiveGatt
                 }
             }
-            syncV640SensorMode()
+            if (unpair != null) sendUnpairWhenReady() else syncV640SensorMode()
         }
     }
 
@@ -1035,6 +1063,45 @@ class PotchBleManager(
         }
     }
 
+    internal fun unpairV640(address: String, onResult: (PotchUnpairState) -> Unit) {
+        val state = _state.value
+        if (unpairRequest != null || !state.isNotificationReady || state.deviceAddress != address ||
+            v640DeviceAddress != address || (!state.supportsWrite && !state.supportsWriteWithoutResponse)
+        ) {
+            onResult(PotchUnpairState.UNAVAILABLE)
+            return
+        }
+        unpairRequest = UnpairRequest(onResult)
+        gattControlHandler.postDelayed(unpairTimeout, UNPAIR_WRITE_TIMEOUT_MS)
+        sendUnpairWhenReady()
+    }
+
+    private fun sendUnpairWhenReady() {
+        val request = unpairRequest ?: return
+        if (request.write != null || commandWriteInFlight) return
+        val withoutResponse = !_state.value.supportsWrite
+        if (!writeGattCommand(byteArrayOf(FACTORY_UNPAIR_OPCODE.toByte()), withoutResponse)) {
+            finishUnpair(PotchUnpairState.FAILED)
+            return
+        }
+        request.write = PotchUnpairWrite(withResponse = !withoutResponse)
+        gattControlHandler.removeCallbacks(unpairTimeout)
+        gattControlHandler.postDelayed(unpairTimeout, UNPAIR_WRITE_TIMEOUT_MS)
+        if (withoutResponse) {
+            gattControlHandler.postDelayed(unpairGracePeriod, UNPAIR_DISCONNECT_DELAY_MS)
+        }
+    }
+
+    private fun finishUnpair(result: PotchUnpairState) {
+        val request = unpairRequest ?: return
+        unpairRequest = null
+        gattControlHandler.removeCallbacks(unpairTimeout)
+        gattControlHandler.removeCallbacks(unpairGracePeriod)
+        dataLogger.logConnectionEvent("unpair_finished", "result=$result")
+        request.onResult(result)
+        if (result == PotchUnpairState.FAILED) syncV640SensorMode()
+    }
+
     /**
      * 특정 BluetoothDevice에 GATT 연결을 시작한다.
      *
@@ -1141,7 +1208,7 @@ class PotchBleManager(
 
     private fun syncV640SensorMode() {
         val state = _state.value
-        if (!state.isNotificationReady || manualDisconnect || commandWriteInFlight ||
+        if (!state.isNotificationReady || manualDisconnect || commandWriteInFlight || unpairRequest != null ||
             modeCommandFailures >= MAX_MODE_COMMAND_ATTEMPTS
         ) return
         val command = state.v640SensorMode?.transitionTo(targetV640Mode) ?: return
@@ -1163,11 +1230,16 @@ class PotchBleManager(
         }
     }
 
-    /** Potch 640의 Ready 스트리밍 종료 명령은 특성이 지원하면 Write With Response로 전송한다. */
-    @SuppressLint("MissingPermission")
     fun writeCommand(
         payload: ByteArray,
         withoutResponse: Boolean = true
+    ): Boolean = unpairRequest == null && writeGattCommand(payload, withoutResponse)
+
+    /** Potch 640의 Ready 스트리밍 종료 명령은 특성이 지원하면 Write With Response로 전송한다. */
+    @SuppressLint("MissingPermission")
+    private fun writeGattCommand(
+        payload: ByteArray,
+        withoutResponse: Boolean
     ): Boolean {
         if (payload.isEmpty()) {
             error("Potch command payload is empty")
@@ -1275,6 +1347,9 @@ class PotchBleManager(
     @SuppressLint("MissingPermission")
     fun close() {
         manualDisconnect = true
+        unpairRequest = null
+        gattControlHandler.removeCallbacks(unpairTimeout)
+        gattControlHandler.removeCallbacks(unpairGracePeriod)
         reconnectHandler.removeCallbacksAndMessages(null)
         stopScan()
         // Service teardown is not a user-requested end of the persistent log sessions.
@@ -1578,6 +1653,12 @@ class PotchBleManager(
 
     @SuppressLint("MissingPermission")
     private fun recoverConnection(reason: String, keepAutoConnect: Boolean = false, retry: Boolean = true) {
+        val unpair = unpairRequest
+        val unpairWrite = unpair?.write
+        if (unpairWrite != null) {
+            finishUnpair(unpairWrite.resultOnDisconnect)
+            return
+        }
         val device = targetDevice
         val canAutoConnect = retry && !manualDisconnect && device != null && mayReconnect() &&
             device.address == registeredTargetAddress && hasBlePermissions() && bluetoothAdapter?.isEnabled == true
@@ -1602,6 +1683,7 @@ class PotchBleManager(
             dataProcessor.reset()
             finishBleLogging(reason)
         }
+        if (unpair != null) finishUnpair(PotchUnpairState.FAILED)
     }
 
     @SuppressLint("MissingPermission")

@@ -1,8 +1,10 @@
 package com.leejang.sleeptandard.Screen
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.DrawableRes
@@ -21,18 +23,24 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.LinkOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -42,6 +50,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -60,6 +69,7 @@ import com.leejang.sleeptandard.Component.neumorphicBackground
 import com.leejang.sleeptandard.Potch.DiscoveredPotch
 import com.leejang.sleeptandard.Potch.PotchBleViewModel
 import com.leejang.sleeptandard.Potch.PotchServiceStateHolder
+import com.leejang.sleeptandard.Potch.PotchUnpairState
 import com.leejang.sleeptandard.ui.theme.AppIcons
 import com.leejang.sleeptandard.ui.theme.Key
 import com.leejang.sleeptandard.ui.theme.SkyBlue
@@ -76,12 +86,16 @@ fun PotchScreen(
     val bleState by potchViewModel.bleState.collectAsState()
     val processorState by potchViewModel.processorState.collectAsState()
     val sensingState by PotchServiceStateHolder.sensingState.collectAsState()
+    val unpairState by PotchServiceStateHolder.unpairState.collectAsState()
     val latestData = processorState.lastParsedData
     var showConnectionSheet by remember { mutableStateOf(openConnectionSheetInitially) }
     var selectedAddress by remember { mutableStateOf<String?>(null) }
     var displayedDevices by remember { mutableStateOf<List<DiscoveredPotch>>(emptyList()) }
     var permissionDenied by remember { mutableStateOf(false) }
+    var unpairAddress by rememberSaveable { mutableStateOf<String?>(null) }
     val isPotchConnected = bleState.isConnected || bleState.isNotificationReady
+    val canShowUnpair = bleState.isNotificationReady && bleState.v640SensorMode != null &&
+        (bleState.supportsWrite || bleState.supportsWriteWithoutResponse)
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
@@ -243,8 +257,37 @@ fun PotchScreen(
 
         Spacer(Modifier.weight(1f))
 
-        val canChangeConnection = sensingState.isAdditional || !sensingState.hasAlarmRecording ||
-            (!isPotchConnected && !bleState.isReconnecting)
+        if (canShowUnpair) {
+            val unpairEnabled = !sensingState.hasAlarmRecording && unpairState == PotchUnpairState.IDLE
+            Column(
+                modifier = Modifier.align(Alignment.CenterHorizontally),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                IconButton(
+                    onClick = { unpairAddress = bleState.deviceAddress },
+                    enabled = unpairEnabled,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .background(White.copy(alpha = 0.12f), CircleShape)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.LinkOff,
+                        contentDescription = "연동 해제",
+                        tint = if (unpairEnabled) White else White.copy(alpha = 0.4f)
+                    )
+                }
+                Text(
+                    text = if (unpairState == PotchUnpairState.IN_PROGRESS) "연동 해제 중" else "연동 해제",
+                    color = White.copy(alpha = if (unpairEnabled) 0.9f else 0.55f),
+                    style = MaterialTheme.typography.labelSmall
+                )
+            }
+            Spacer(Modifier.height(10.dp))
+        }
+
+        val canChangeConnection = unpairState != PotchUnpairState.IN_PROGRESS &&
+            (sensingState.isAdditional || !sensingState.hasAlarmRecording ||
+                (!isPotchConnected && !bleState.isReconnecting))
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -290,6 +333,59 @@ fun PotchScreen(
         }
 
         Spacer(Modifier.height(20.dp))
+    }
+
+    unpairAddress?.let { address ->
+        AlertDialog(
+            onDismissRequest = { unpairAddress = null },
+            title = { Text("팟치 연동 해제") },
+            text = {
+                Text("팟치의 페어링 정보와 앱에 저장된 기기 등록을 지웁니다. 다시 사용하려면 팟치를 새로 등록해 주세요.")
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    unpairAddress = null
+                    potchViewModel.unpairPotch(address)
+                }) {
+                    Text("연동 해제", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { unpairAddress = null }) { Text("취소") }
+            }
+        )
+    }
+
+    val unpairMessage = when (unpairState) {
+        PotchUnpairState.COMPLETE ->
+            "팟치에 초기화 명령을 보내고 앱의 기기 등록을 지웠습니다. Android Bluetooth 목록에 팟치가 남아 있으면 기기 삭제를 선택해 주세요."
+        PotchUnpairState.UNCONFIRMED ->
+            "앱의 기기 등록을 지웠습니다. 팟치의 보라색 LED가 빠르게 깜박였다면 페어링 초기화가 완료된 것입니다. Android Bluetooth 목록에 팟치가 남아 있으면 기기 삭제를 선택해 주세요."
+        PotchUnpairState.FAILED ->
+            "팟치에 연동 해제 명령을 보내는 중 오류가 발생했습니다. 연결을 확인한 뒤 다시 시도해 주세요."
+        PotchUnpairState.UNAVAILABLE ->
+            "등록된 팟치가 연결되어 있고 수면 기록이 끝난 상태에서 연동을 해제할 수 있습니다."
+        else -> null
+    }
+    if (unpairMessage != null) {
+        val registrationCleared = unpairState == PotchUnpairState.COMPLETE ||
+            unpairState == PotchUnpairState.UNCONFIRMED
+        AlertDialog(
+            onDismissRequest = potchViewModel::dismissUnpairResult,
+            title = { Text("팟치 연동 해제") },
+            text = { Text(unpairMessage) },
+            confirmButton = {
+                TextButton(onClick = potchViewModel::dismissUnpairResult) { Text("확인") }
+            },
+            dismissButton = if (registrationCleared) {
+                {
+                    TextButton(onClick = {
+                        potchViewModel.dismissUnpairResult()
+                        context.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+                    }) { Text("Bluetooth 설정") }
+                }
+            } else null
+        )
     }
 
     if (showConnectionSheet) {

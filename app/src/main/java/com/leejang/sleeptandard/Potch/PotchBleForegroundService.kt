@@ -145,6 +145,7 @@ class PotchBleForegroundService : Service() {
         }
 
         fun requestStopFromScreen() {
+            if (PotchServiceStateHolder.unpairState.value == PotchUnpairState.IN_PROGRESS) return
             val service = activeService?.takeUnless { it.isStoppingService } ?: return
             val tail = service.additionalSensing
             if (tail != null) finishAdditionalSensing(service, tail.id, tail.revision, immediate = true)
@@ -153,6 +154,16 @@ class PotchBleForegroundService : Service() {
 
         fun requestCancelDeviceDiscovery() {
             activeService?.takeUnless { it.isStoppingService }?.cancelDeviceDiscovery()
+        }
+
+        fun requestUnpair(address: String) {
+            if (PotchServiceStateHolder.unpairState.value == PotchUnpairState.IN_PROGRESS) return
+            val service = activeService?.takeUnless { it.isStoppingService }
+            if (service == null) {
+                PotchServiceStateHolder.setUnpairState(PotchUnpairState.UNAVAILABLE)
+            } else {
+                service.unpairPotch(address)
+            }
         }
 
         private fun finishClosedFiles(context: Context) {
@@ -791,6 +802,26 @@ class PotchBleForegroundService : Service() {
     private fun hasAlarmRecording(): Boolean =
         AlarmLogSessionStore(this).load().any { it.phase != AlarmLogPhase.CLOSED }
 
+    private fun unpairPotch(address: String) {
+        val manager = bleManager
+        if (manager == null || getRegisteredPotchAddress() != address || alarmPrefs.isAlarmSet() ||
+            hasAlarmRecording()
+        ) {
+            PotchServiceStateHolder.setUnpairState(PotchUnpairState.UNAVAILABLE)
+            return
+        }
+        PotchServiceStateHolder.setUnpairState(PotchUnpairState.IN_PROGRESS)
+        manager.unpairV640(address) { result ->
+            if (result == PotchUnpairState.COMPLETE || result == PotchUnpairState.UNCONFIRMED) {
+                registerDeviceWhenReady = false
+                clearRegisteredPotch()
+                manager.reportRegisteredDeviceRemoved()
+                stopPotchReceivingAndSave()
+            }
+            PotchServiceStateHolder.setUnpairState(result)
+        }
+    }
+
     private fun refreshSensing() {
         val store = AlarmLogSessionStore(this)
         val sessions = store.load()
@@ -916,6 +947,9 @@ class PotchBleForegroundService : Service() {
         if (activeService === this) {
             activeService = null
             PotchServiceStateHolder.setSensingState(false, false)
+            if (PotchServiceStateHolder.unpairState.value == PotchUnpairState.IN_PROGRESS) {
+                PotchServiceStateHolder.setUnpairState(PotchUnpairState.FAILED)
+            }
         }
         Log.w(TAG, "onDestroy() - ForegroundService destroyed")
         dataLogger?.logDebug(TAG, "onDestroy() - ForegroundService destroyed", "W")
@@ -1119,7 +1153,7 @@ class PotchBleForegroundService : Service() {
 
     private fun clearRegisteredPotch() {
         getSharedPreferences("potch_service", MODE_PRIVATE)
-            .edit {
+            .edit(commit = true) {
                 remove("registered_potch_address")
                 remove("registered_potch_name")
             }

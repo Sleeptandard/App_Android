@@ -13,6 +13,13 @@ object PotchServiceStateHolder {
     private val _sensingState = MutableStateFlow(PotchSensingState())
     val sensingState: StateFlow<PotchSensingState> = _sensingState
 
+    private val _unpairState = MutableStateFlow(PotchUnpairState.IDLE)
+    val unpairState: StateFlow<PotchUnpairState> = _unpairState
+
+    internal fun setUnpairState(state: PotchUnpairState) {
+        _unpairState.value = state
+    }
+
     internal fun setSensingState(hasAlarmRecording: Boolean, isAdditional: Boolean) {
         _sensingState.value = PotchSensingState(hasAlarmRecording, isAdditional)
     }
@@ -48,3 +55,5 @@ object PotchServiceStateHolder {
 }
 
 data class PotchSensingState(val hasAlarmRecording: Boolean = false, val isAdditional: Boolean = false)
+
+enum class PotchUnpairState { IDLE, IN_PROGRESS, COMPLETE, UNCONFIRMED, FAILED, UNAVAILABLE }

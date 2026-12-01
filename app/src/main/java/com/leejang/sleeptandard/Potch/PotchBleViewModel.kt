@@ -111,6 +111,14 @@ class PotchBleViewModel(
         PotchBleForegroundService.requestCancelDeviceDiscovery()
     }
 
+    fun unpairPotch(address: String) {
+        PotchBleForegroundService.requestUnpair(address)
+    }
+
+    fun dismissUnpairResult() {
+        PotchServiceStateHolder.setUnpairState(PotchUnpairState.IDLE)
+    }
+
     fun removeRegisteredPotch() {
         val context = getApplication<Application>().applicationContext
         val intent = Intent(context, PotchBleForegroundService::class.java).apply {
