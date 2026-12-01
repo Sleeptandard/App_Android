@@ -29,6 +29,8 @@ Android 앱의 Potch V640 전환 변경사항. 패킷과 원시 로그 형식은
 
 - V640 알람 세션의 첫 유효 Active 패킷에서 `potch640_raw_*.bin`을 생성한다. PPG·IMU와 ECG·호흡 원본을 수신 순서대로 같은 파일에 기록한다. 파일은 8바이트 헤더 `P640` + 버전 1 + 예약 바이트 3개로 시작한다. 각 레코드는 휴대폰 수신 시각 8바이트(Unix ms LE), 페이로드 길이 2바이트(LE), 원본 패킷 190·238·163바이트 중 하나로 구성된다. [PotchV640RawLog.kt](../app/src/main/java/com/leejang/sleeptandard/Potch/PotchV640RawLog.kt)
 - 원시 기록은 알람 해제 후 5분까지 이어진다. 앱 재시작 시 같은 알람 파일의 완전한 레코드를 유지하고 잘린 마지막 레코드를 제거한 뒤 이어 쓴다. V640 로그는 로컬로 내보내며, 서버 업로드 계약은 기존 142바이트 패킷 형식에 적용된다. 한 알람에서 두 기기 형식이 수신되면 형식별 파일을 생성한다. [PotchDataLogger.kt](../app/src/main/java/com/leejang/sleeptandard/Potch/PotchDataLogger.kt) · [AlarmLogSession.kt](../app/src/main/java/com/leejang/sleeptandard/Potch/AlarmLogSession.kt) · [기존 업로드 계약](potch-raw-upload-api.md)
+- DP feature CSV는 기존 수면 세션이 준비된 뒤 원시 기록과 같은 구간에서 V640 DP 프레임을 1초 틱마다 한 행으로 저장한다. `DP feature_YYMMDD_HHMMSS.csv`의 시각은 알람을 설정한 휴대폰 시각이고, `timestamp` 열은 프레임 계산 시점의 휴대폰 Unix 밀리초다. 파일명 충돌 시 번호를 붙인다. 종료 시 `Download/PotchLogs`에 내보내며 재시작 시 마지막 불완전한 행을 복구한다. [PotchDpFeatureLog.kt](../app/src/main/java/com/leejang/sleeptandard/Potch/PotchDpFeatureLog.kt)
+- ECG HR 열은 ECG에서 계산된 값만 저장한다. 30초 HR은 iOS DP와 동일한 NN 간격 중앙값 기반 BPM을 사용한다. 호흡 burst 열은 DP의 진폭 비율(`respAmpBurst`)을 저장한다. 3채널 PPG lower-envelope RR·RRV는 참조한 DP에 정의가 없어 빈 열을 남긴다. NaN이나 무한대는 빈 셀로 저장한다. [PotchDpFeatureLog.kt](../app/src/main/java/com/leejang/sleeptandard/Potch/PotchDpFeatureLog.kt)
 - BLE 디버그는 `potch_debug_log_*.txt`에, 안정 구간과 기준선 정보는 `potch_stability_episode_log_*.csv`에 기록한다. [PotchDataLogger.kt](../app/src/main/java/com/leejang/sleeptandard/Potch/PotchDataLogger.kt)
 
 ## 개인 기준선

@@ -34,6 +34,7 @@ class AlarmScheduler(private val context: Context) {
         PotchBleForegroundService.requestStopAlarmMonitoring(context, previousTarget)
 
         val targetTime = calculateNextTriggerTime(alarm)
+        val alarmSetAtMillis = System.currentTimeMillis()
         preferences.saveAlarm(alarm, targetTime)
 
         Log.i(
@@ -71,7 +72,8 @@ class AlarmScheduler(private val context: Context) {
         SleepSessionStartManager.createOrUpdate(
             context = context,
             alarmId = alarm.id,
-            targetTimeMillis = targetTime
+            targetTimeMillis = targetTime,
+            alarmSetAtMillis = alarmSetAtMillis
         )
     }
 

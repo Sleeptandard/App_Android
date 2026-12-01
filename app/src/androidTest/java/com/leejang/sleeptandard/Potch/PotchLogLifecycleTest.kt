@@ -170,13 +170,13 @@ class PotchLogLifecycleTest {
         logger.syncAlarmFiles(listOf(session), 1_000L)
         assertNull(logger.getWorkingLogPath())
         val processor = PotchDataProcessor(dataLogger = logger, elapsedRealtime = { 0L })
-        processor.processIncomingData(v640Packet(0x5B, 54))
-        processor.processIncomingData(v640Packet(0x6F, 163))
-        processor.processIncomingData(v640Packet(0x5A, 190).apply { this[10] = 1 })
+        processor.processIncomingData(sensorPacket(0x5B, 54))
+        processor.processIncomingData(sensorPacket(0x6F, 163))
+        processor.processIncomingData(sensorPacket(0x5A, 190).apply { this[10] = 1 })
         assertNull(logger.getWorkingLogPath())
 
-        val ppg = v640Packet(0x5A, 190)
-        val ecg = v640Packet(0x6E, 163)
+        val ppg = sensorPacket(0x5A, 190)
+        val ecg = sensorPacket(0x6E, 163)
         processor.processIncomingData(ppg)
         val raw = File(requireNotNull(logger.getWorkingLogPath()))
         assertTrue(raw.name.startsWith("potch640_raw_"))
@@ -207,11 +207,11 @@ class PotchLogLifecycleTest {
         first.syncAlarmFiles(listOf(session), 1_000L)
         first.logRawPacket(2_000L, packet)
         val raw510 = File(requireNotNull(first.getWorkingLogPath()))
-        val ecg = v640Packet(0x6E, 163)
+        val ecg = sensorPacket(0x6E, 163)
         first.logV640RawPacket(2_100L, ecg)
         val raw640 = File(requireNotNull(first.getWorkingLogPath()))
         first.closeHandlesForRecovery()
-        val ppg = v640Packet(0x5A, 190)
+        val ppg = sensorPacket(0x5A, 190)
         val record = requireNotNull(PotchV640RawLog.encodeRecord(3_000L, ppg))
         raw640.appendBytes(record.copyOf(50))
 
@@ -228,10 +228,77 @@ class PotchLogLifecycleTest {
         assertTrue(raw640.name in exported)
     }
 
-    private fun v640Packet(type: Int, size: Int): ByteArray {
+    @Test fun dpTicksWriteFeatureAndScoreCsvsAndResumeUntilTheAlarmTailEnds() {
+        val timedSession = session.copy(alarmSetAtMillis = 5_000L)
+        val first = logger()
+        val processor = PotchDataProcessor(dataLogger = first, elapsedRealtime = { 0L })
+        processor.processIncomingData(sensorPacket(0x5A, 190))
+        processor.processV640Tick()
+        val name = PotchDpFeatureLog.fileName(timedSession.alarmSetAtMillis)
+        val scoreName = PotchPreAicScoreLog.fileName(timedSession.alarmSetAtMillis)
+        fun internalLog(name: String) = PotchDataLogger.listInternalLogFiles(context).find { it.name == name }
+        assertNull(internalLog(name))
+        assertNull(internalLog(scoreName))
+
+        first.syncAlarmFiles(listOf(timedSession), 1_000L)
+        processor.processIncomingData(sensorPacket(0x6E, 163))
+        processor.processV640Tick()
+        val file = File(requireNotNull(internalLog(name)).absolutePath)
+        val scoreFile = File(requireNotNull(internalLog(scoreName)).absolutePath)
+        assertEquals(2, file.readLines().size)
+        val firstScoreRow = scoreFile.readLines().last()
+        val arousal = processor.state.value.arousalState
+        val firstTimestamp = firstScoreRow.substringBefore(',').toLong()
+        assertEquals(PotchPreAicScoreLog.encodeRow(firstTimestamp, arousal).decodeToString().trimEnd(), firstScoreRow)
+        first.closeHandlesForRecovery()
+        file.appendText("partial")
+        scoreFile.appendText("partial")
+
+        val second = logger()
+        val now = System.currentTimeMillis()
+        val tail = timedSession.copy(phase = AlarmLogPhase.RINGING).dismiss(now)
+        second.syncAlarmFiles(listOf(tail), now)
+        val frame = requireNotNull(processor.state.value.v640Frame)
+        second.logV640DpFrame(tail.rawStopAtMillis - 1L, frame, 64)
+        second.logV640DpFrame(tail.rawStopAtMillis, frame, 64)
+        second.logPreAicScores(tail.rawStopAtMillis - 1L, arousal)
+        second.logPreAicScores(tail.rawStopAtMillis, arousal)
+        second.syncAlarmFiles(listOf(tail), tail.rawStopAtMillis)
+
+        val rows = file.readLines()
+        assertEquals(3, rows.size)
+        assertEquals(PotchDpFeatureLog.header.trimEnd(), rows.first())
+        assertEquals((tail.rawStopAtMillis - 1L).toString(), rows.last().substringBefore(','))
+        assertTrue(rows[1].substringBefore(',').toLong() < rows.last().substringBefore(',').toLong())
+        assertTrue(name in exported)
+        assertEquals(
+            listOf(PotchPreAicScoreLog.header.trimEnd(), firstScoreRow,
+                PotchPreAicScoreLog.encodeRow(tail.rawStopAtMillis - 1L, arousal).decodeToString().trimEnd()),
+            scoreFile.readLines()
+        )
+        assertTrue(scoreName in exported)
+    }
+
+    @Test fun legacyBurstAlsoWritesThePublishedArousalScores() {
+        val logger = logger()
+        logger.syncAlarmFiles(listOf(session), 1_000L)
+        val processor = PotchDataProcessor(dataLogger = logger)
+        repeat(8) { sequence -> processor.processIncomingData(sensorPacket(0x5A, 142, sequence)) }
+        val featureName = PotchPreAicScoreLog.fileName(session.alarmSetAtMillis)
+        val file = PotchDataLogger.listInternalLogFiles(context).single { it.name == featureName }
+        val rows = File(file.absolutePath).readLines()
+        assertEquals(2, rows.size)
+        val arousal = processor.state.value.arousalState
+        val timestamp = rows.last().substringBefore(',').toLong()
+        assertEquals(PotchPreAicScoreLog.encodeRow(timestamp, arousal).decodeToString().trimEnd(), rows.last())
+    }
+
+    private fun sensorPacket(type: Int, size: Int, sequence: Int = 0): ByteArray {
         val data = ByteArray(size)
         data[0] = 0xA5.toByte()
         data[1] = type.toByte()
+        data[2] = sequence.toByte()
+        data[3] = (sequence ushr 8).toByte()
         var crc = 0xFFFF
         for (i in 0 until size - 2) {
             for (bit in 7 downTo 0) {

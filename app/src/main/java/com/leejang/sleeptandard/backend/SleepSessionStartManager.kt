@@ -26,7 +26,7 @@ object SleepSessionStartManager {
     private const val UNIQUE_WORK_PREFIX = "sleep_session_start_"
     private const val SESSION_PREFS = "sleep_server_session_ids"
 
-    fun createOrUpdate(context: Context, alarmId: Int, targetTimeMillis: Long) {
+    fun createOrUpdate(context: Context, alarmId: Int, targetTimeMillis: Long, alarmSetAtMillis: Long) {
         val appContext = context.applicationContext
         val store = AlarmLogSessionStore(appContext)
         val existing = store.load().lastOrNull { it.phase == AlarmLogPhase.SCHEDULED }
@@ -46,7 +46,7 @@ object SleepSessionStartManager {
                 workDataOf(
                     SleepSessionStartWorker.KEY_ALARM_ID to alarmId,
                     SleepSessionStartWorker.KEY_TARGET_TIME to targetTimeMillis,
-                    SleepSessionStartWorker.KEY_STARTED_AT to System.currentTimeMillis()
+                    SleepSessionStartWorker.KEY_STARTED_AT to alarmSetAtMillis
                 )
             )
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
@@ -119,7 +119,8 @@ class SleepSessionStartWorker(
                 alarmId = alarmId,
                 target = targetTimeMillis,
                 serverSessionId = session.sessionId,
-                startedAtMillis = session.startedAtMillis
+                startedAtMillis = session.startedAtMillis,
+                alarmSetAtMillis = startedAtMillis
             )
             runCatching {
                 PotchBleForegroundService.requestSyncAlarmLogging(appContext)

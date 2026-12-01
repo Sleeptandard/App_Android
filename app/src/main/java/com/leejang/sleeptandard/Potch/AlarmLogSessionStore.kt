@@ -14,16 +14,13 @@ class AlarmLogSessionStore(context: Context) {
         alarmId: Int,
         target: Long,
         serverSessionId: String,
-        startedAtMillis: Long
+        startedAtMillis: Long,
+        alarmSetAtMillis: Long = startedAtMillis
     ) = update { sessions ->
         val previous = sessions.lastOrNull { it.phase == AlarmLogPhase.SCHEDULED }
         if (previous == null) {
-            AlarmLogSessionPolicy.schedule(
-                sessions,
-                alarmId,
-                target,
-                startedAtMillis,
-                serverSessionId
+            sessions + AlarmLogSession(
+                serverSessionId, alarmId, target, startedAtMillis, alarmSetAtMillis = alarmSetAtMillis
             )
         } else {
             sessions.map { session ->
@@ -77,7 +74,7 @@ class AlarmLogSessionStore(context: Context) {
                 array.put(JSONObject().put("id", it.id).put("alarmId", it.alarmId)
                     .put("target", it.targetTimeMillis).put("started", it.startedAtMillis)
                     .put("phase", it.phase.name).put("rawStop", it.rawStopAtMillis)
-                    .put("stabilityStop", it.stabilityStopAtMillis))
+                    .put("stabilityStop", it.stabilityStopAtMillis).put("alarmSetAt", it.alarmSetAtMillis))
             }
             check(preferences.edit().putString("sessions", array.toString()).commit())
             next
@@ -89,7 +86,7 @@ class AlarmLogSessionStore(context: Context) {
             val row = array.getJSONObject(index)
             AlarmLogSession(row.getString("id"), row.getInt("alarmId"), row.getLong("target"),
                 row.getLong("started"), AlarmLogPhase.valueOf(row.getString("phase")),
-                row.optLong("rawStop"), row.optLong("stabilityStop"))
+                row.optLong("rawStop"), row.optLong("stabilityStop"), row.optLong("alarmSetAt", row.getLong("started")))
         }
     }
 
