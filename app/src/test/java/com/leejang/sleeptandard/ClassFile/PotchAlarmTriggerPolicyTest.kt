@@ -6,7 +6,7 @@ import org.junit.Test
 
 class PotchAlarmTriggerPolicyTest {
     private val target = 2_000_000L
-    private val windowStart = target - AlarmScheduler.MONITORING_WINDOW_MILLIS
+    private val windowStart = target - 20 * 60_000L
 
     @Test
     fun `score must be strictly greater than 80`() {
@@ -15,7 +15,7 @@ class PotchAlarmTriggerPolicyTest {
     }
 
     @Test
-    fun `score is ignored before the 15 minute window`() {
+    fun `score is ignored before the 20 minute window`() {
         assertFalse(PotchAlarmTriggerPolicy.shouldTrigger(100.0, windowStart - 1L, target))
         assertTrue(PotchAlarmTriggerPolicy.shouldTrigger(100.0, windowStart, target))
     }

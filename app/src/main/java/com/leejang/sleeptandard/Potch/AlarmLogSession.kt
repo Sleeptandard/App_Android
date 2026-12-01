@@ -1,6 +1,6 @@
 package com.leejang.sleeptandard.Potch
 
-/** File lifetime is independent of BLE connectivity and the 15-minute scoring window. */
+/** File lifetime is independent of BLE connectivity and the wake window. */
 enum class AlarmLogPhase { SCHEDULED, RINGING, POST_ALARM, CLOSED }
 
 data class AlarmLogSession(

@@ -13,7 +13,7 @@ import java.util.Calendar
 
 /**
  * One user alarm is represented by two exact alarms:
- * 1. start Potch monitoring 15 minutes before the requested time;
+ * 1. start Potch monitoring at the beginning of the wake window;
  * 2. ring at the requested time as a fail-safe.
  */
 class AlarmScheduler(private val context: Context) {
@@ -96,7 +96,7 @@ class AlarmScheduler(private val context: Context) {
         return triggerTime
     }
 
-    /** Cancels both the target-time alarm and the 15-minute monitoring alarm. */
+    /** Cancels both the target-time alarm and the wake-window monitoring alarm. */
     fun cancel(alarm: Alarm) {
         val preferences = AlarmPreferences(context)
         val targetTime = preferences.getScheduledTriggerTimeMillis()
@@ -206,7 +206,7 @@ class AlarmScheduler(private val context: Context) {
         )
 
     companion object {
-        const val MONITORING_WINDOW_MINUTES = 15
+        const val MONITORING_WINDOW_MINUTES = 20
         const val POTCH_SCORE_THRESHOLD = 80.0
         const val ACTION_RING_ALARM = "com.leejang.sleeptandard.action.RING_ALARM"
         const val ACTION_START_POTCH_MONITORING =

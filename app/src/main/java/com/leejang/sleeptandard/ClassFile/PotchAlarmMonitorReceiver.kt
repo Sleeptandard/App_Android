@@ -8,7 +8,7 @@ import androidx.core.content.ContextCompat
 import com.leejang.sleeptandard.Potch.PotchBleForegroundService
 import com.leejang.sleeptandard.Prefs.AlarmPreferences
 
-/** Starts Potch acquisition when the fixed 15-minute smart-alarm window opens. */
+/** Starts Potch monitoring when the smart-alarm wake window opens. */
 class PotchAlarmMonitorReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val alarmId = intent.getIntExtra(AlarmScheduler.EXTRA_ALARM_ID, 0)

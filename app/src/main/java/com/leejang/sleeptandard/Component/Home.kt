@@ -639,7 +639,7 @@ fun WindowTutorial(
                     )
                     Spacer(Modifier.height(16.dp))
                     Text(
-                        text = "설정 시각 15분 전부터\n각성점수를 실시간으로 확인해요",
+                        text = "설정 시각 ${AlarmScheduler.MONITORING_WINDOW_MINUTES}분 전부터\n각성점수를 실시간으로 확인해요",
                         textAlign = TextAlign.Center,
                         style = MaterialTheme.typography.bodyMedium.copy(fontSize = 16.sp)
                     )
