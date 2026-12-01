@@ -828,6 +828,7 @@ class PotchDataProcessor(
                 intervals = if (ecgAvailable) respiration.intervals.filter { it.continuity == respiration.continuity } else emptyList()
             )
         )
+        dataLogger?.logPreAicScores(now, arousal)
         val stability = stabilityCalculator?.processFrame(
             baselineSource,
             StabilityFrameInput(
@@ -1102,6 +1103,7 @@ class PotchDataProcessor(
                 heartRateStatus = status,
                 analysisSegmentId = analysisSegmentId
             )
+        dataLogger?.logPreAicScores(now, arousalState)
         val stabilityState = stabilityCalculator?.processFrame(
             baselineSource,
             StabilityFrameInput(
