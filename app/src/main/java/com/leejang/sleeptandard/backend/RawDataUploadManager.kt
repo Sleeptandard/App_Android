@@ -69,6 +69,7 @@ object RawDataUploadManager {
             .filter { it.name.startsWith("potch_packet_raw_data_") && it.name.endsWith(".bin") }
             .filter { PotchLogExporter.isClosed(context, it.name) }
             .map { File(it.absolutePath) }
+            .filter { PotchRawFileContract.sessionId(it) != null }
             .filterNot { uploadedMarker(it).exists() }
             .forEach { enqueue(context, it) }
     }

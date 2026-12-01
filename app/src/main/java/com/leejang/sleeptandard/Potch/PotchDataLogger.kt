@@ -7,6 +7,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.util.Log
 import com.leejang.sleeptandard.backend.RawDataUploadManager
+import com.leejang.sleeptandard.backend.PotchRawFileContract
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -234,7 +235,8 @@ class PotchDataLogger(context: Context, private val closedFileExporter: ((File) 
         val stopped = rawSessions.keys - desiredRaw.keys
         for (id in stopped) {
             val current = rawSessions.remove(id) ?: continue
-            finishRawFiles(current.session, current.outputs)
+            val finalSession = sessions.find { it.id == id } ?: current.session
+            finishRawFiles(finalSession, current.outputs)
             finishAlarmCsvFiles(current.session, current.csvOutputs)
         }
         desiredRaw.forEach { (id, session) ->
@@ -256,6 +258,15 @@ class PotchDataLogger(context: Context, private val closedFileExporter: ((File) 
                 finishAlarmCsvFiles(session)
             }
             if (!session.recordsStability) exportClosed(alarmFile(session, "potch_stability_episode_log", "csv"))
+        }
+    }
+
+    /** Finalizes persisted files when there is no live BLE service or writer. */
+    fun finishClosedAlarmFiles(sessions: List<AlarmLogSession>) {
+        for (session in sessions) {
+            finishRawFiles(session)
+            finishAlarmCsvFiles(session)
+            exportClosed(alarmFile(session, "potch_stability_episode_log", "csv"))
         }
     }
 
@@ -398,11 +409,20 @@ class PotchDataLogger(context: Context, private val closedFileExporter: ((File) 
         for (format in RawFormat.entries) {
             val output = outputs[format]
             val file = output?.file ?: alarmFile(session, format.prefix, "bin")
+            val serverId = session.serverSessionId
+            val destination = if (format == RawFormat.LEGACY && serverId != null && serverId != session.id) {
+                alarmFile(session.copy(id = serverId), format.prefix, "bin")
+            } else file
             runCatching {
                 output?.stream?.close()
-                if (!file.isFile || PotchLogExporter.isClosed(appContext, file.name)) return@runCatching
-                if (output == null) prepareRawFile(file, format)
-                if (file.length() > format.headerSize) exportClosed(file)
+                if (file.isFile && !PotchLogExporter.isClosed(appContext, file.name)) {
+                    if (output == null) prepareRawFile(file, format)
+                    if (file != destination && !destination.exists()) {
+                        Files.move(file.toPath(), destination.toPath())
+                    }
+                }
+                if (destination.length() > format.headerSize &&
+                    !PotchLogExporter.isClosed(appContext, destination.name)) exportClosed(destination)
             }.onFailure { error ->
                 logDebug("PotchDataLogger", "${format.name} raw log 종료 실패: ${error.message}", "E")
             }
@@ -577,7 +597,7 @@ class PotchDataLogger(context: Context, private val closedFileExporter: ((File) 
         lastSavedFilePath = file.absolutePath
         closedFileExporter?.invoke(file) ?: run {
             PotchLogExporter.enqueue(appContext, file.name)
-            if (file.name.startsWith("${RawFormat.LEGACY.prefix}_") && file.extension == "bin") {
+            if (PotchRawFileContract.sessionId(file) != null) {
                 RawDataUploadManager.enqueue(appContext, file)
             }
         }

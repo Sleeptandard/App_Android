@@ -48,6 +48,12 @@ class AlarmScheduler(private val context: Context) {
             targetTime,
             targetPendingIntent(alarm)
         )
+        SleepSessionStartManager.createOrUpdate(
+            context = context,
+            alarmId = alarm.id,
+            targetTimeMillis = targetTime,
+            alarmSetAtMillis = alarmSetAtMillis
+        )
 
         val monitoringStartTime = targetTime - MONITORING_WINDOW_MILLIS
         Log.i(
@@ -69,12 +75,6 @@ class AlarmScheduler(private val context: Context) {
                 monitoringPendingIntent(alarm.id, targetTime)
             )
         }
-        SleepSessionStartManager.createOrUpdate(
-            context = context,
-            alarmId = alarm.id,
-            targetTimeMillis = targetTime,
-            alarmSetAtMillis = alarmSetAtMillis
-        )
     }
 
     fun calculateNextTriggerTime(alarm: Alarm): Long {
@@ -102,10 +102,10 @@ class AlarmScheduler(private val context: Context) {
         val targetTime = preferences.getScheduledTriggerTimeMillis()
         cancelPendingIntents(alarm.id)
         preferences.clearScheduledTriggerTime()
-        SleepSessionStartManager.cancel(context, alarm.id)
         PotchBleForegroundService.requestStopAlarmMonitoring(context, targetTime)
-        AlarmLogSessionStore(context).cancel(targetTime)
-        PotchBleForegroundService.requestSyncAlarmLogging(context)
+        val session = AlarmLogSessionStore(context).cancel(targetTime, PotchBleForegroundService.isSensingConnected())
+        if (session != null) PotchPostAlarmStopReceiver.onSensingChanged(context, session)
+        else PotchBleForegroundService.requestSyncAlarmLogging(context)
         Log.i(
             WTF_TAG,
             "알람 예약 취소: alarmId=${alarm.id}, targetTimeMillis=$targetTime, " +

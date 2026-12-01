@@ -108,11 +108,7 @@ class PotchBleViewModel(
     }
 
     fun cancelDeviceDiscovery() {
-        val context = getApplication<Application>().applicationContext
-        val intent = Intent(context, PotchBleForegroundService::class.java).apply {
-            action = PotchBleForegroundService.ACTION_CANCEL_DEVICE_DISCOVERY
-        }
-        ContextCompat.startForegroundService(context, intent)
+        PotchBleForegroundService.requestCancelDeviceDiscovery()
     }
 
     fun removeRegisteredPotch() {
@@ -128,13 +124,7 @@ class PotchBleViewModel(
     }
 
     fun stopReconnectAndSaveLog() {
-        val context = getApplication<Application>().applicationContext
-
-        val intent = Intent(context, PotchBleForegroundService::class.java).apply {
-            action = PotchBleForegroundService.ACTION_STOP_AND_SAVE
-        }
-
-        ContextCompat.startForegroundService(context, intent)
+        PotchBleForegroundService.requestStopFromScreen()
     }
 
     fun resetProcessor() {

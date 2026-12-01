@@ -3,6 +3,7 @@ package com.leejang.sleeptandard.Potch
 import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.UUID
 
 /** Synchronous small metadata commits keep receiver/service races from reopening finished files. */
 class AlarmLogSessionStore(context: Context) {
@@ -10,48 +11,22 @@ class AlarmLogSessionStore(context: Context) {
 
     fun load(): List<AlarmLogSession> = synchronized(lock) { read() }
 
-    fun bindServerSession(
-        alarmId: Int,
-        target: Long,
-        serverSessionId: String,
-        startedAtMillis: Long,
-        alarmSetAtMillis: Long = startedAtMillis
-    ) = update { sessions ->
-        val previous = sessions.lastOrNull { it.phase == AlarmLogPhase.SCHEDULED }
-        if (previous == null) {
-            sessions + AlarmLogSession(
-                serverSessionId, alarmId, target, startedAtMillis, alarmSetAtMillis = alarmSetAtMillis
-            )
-        } else {
-            sessions.map { session ->
-                if (session.id == previous.id) {
-                    session.copy(
-                        id = serverSessionId,
-                        alarmId = alarmId,
-                        targetTimeMillis = target,
-                        startedAtMillis = startedAtMillis
-                    )
-                } else {
-                    session
-                }
-            }
+    fun schedule(alarmId: Int, target: Long, now: Long, connected: Boolean): AlarmLogSession =
+        update { AlarmLogSessionPolicy.schedule(it, alarmId, target, now, "local-${UUID.randomUUID()}", connected) }
+            .last { it.phase == AlarmLogPhase.SCHEDULED }
+
+    fun bindServerSession(id: String, serverSessionId: String) = update { sessions ->
+        sessions.map {
+            if (it.id == id && it.phase != AlarmLogPhase.CLOSED && it.serverSessionId == null) {
+                it.copy(serverSessionId = serverSessionId)
+            } else it
         }
     }
 
-    fun updateScheduledAlarm(alarmId: Int, target: Long) = update { sessions ->
-        val previous = sessions.lastOrNull { it.phase == AlarmLogPhase.SCHEDULED }
-            ?: return@update sessions
-        AlarmLogSessionPolicy.schedule(
-            sessions,
-            alarmId,
-            target,
-            previous.startedAtMillis,
-            previous.id
-        )
-    }
-
-    fun cancel(target: Long) = update {
-        AlarmLogSessionPolicy.cancel(it, target, System.currentTimeMillis())
+    fun cancel(target: Long, connected: Boolean = false): AlarmLogSession? = synchronized(lock) {
+        val id = read().lastOrNull { it.phase == AlarmLogPhase.SCHEDULED && it.targetTimeMillis == target }?.id
+            ?: return@synchronized null
+        update { AlarmLogSessionPolicy.cancel(it, target, System.currentTimeMillis(), connected) }.find { it.id == id }
     }
 
     fun ring(alarmId: Int, target: Long): String? = synchronized(lock) {
@@ -60,11 +35,22 @@ class AlarmLogSessionStore(context: Context) {
             (target == 0L || it.targetTimeMillis == target) }?.id
     }
 
-    fun dismiss(id: String): AlarmLogSession? = synchronized(lock) {
-        update { AlarmLogSessionPolicy.dismiss(it, id, System.currentTimeMillis()) }.find { it.id == id }
+    fun dismiss(id: String, connected: Boolean): AlarmLogSession? =
+        update { AlarmLogSessionPolicy.dismiss(it, id, System.currentTimeMillis(), connected) }.find { it.id == id }
+
+    fun finishAdditional(id: String, revision: Long, immediate: Boolean = false): Boolean = synchronized(lock) {
+        val before = read()
+        val after = AlarmLogSessionPolicy.finishAdditional(before, id, revision, System.currentTimeMillis(), immediate)
+        if (before == after) return@synchronized false
+        update { after }
+        true
     }
 
-    fun removeFinished(ids: Set<String>) = update { sessions -> sessions.filterNot { it.id in ids } }
+    fun removeFinished(ids: Set<String>) {
+        if (ids.isNotEmpty()) update { sessions ->
+            sessions.filterNot { it.id in ids && it.phase == AlarmLogPhase.CLOSED }
+        }
+    }
 
     private fun update(transform: (List<AlarmLogSession>) -> List<AlarmLogSession>): List<AlarmLogSession> =
         synchronized(lock) {
@@ -74,7 +60,8 @@ class AlarmLogSessionStore(context: Context) {
                 array.put(JSONObject().put("id", it.id).put("alarmId", it.alarmId)
                     .put("target", it.targetTimeMillis).put("started", it.startedAtMillis)
                     .put("phase", it.phase.name).put("rawStop", it.rawStopAtMillis)
-                    .put("stabilityStop", it.stabilityStopAtMillis).put("alarmSetAt", it.alarmSetAtMillis))
+                    .put("stabilityStop", it.stabilityStopAtMillis).put("alarmSetAt", it.alarmSetAtMillis)
+                    .put("revision", it.revision).put("serverId", it.serverSessionId ?: JSONObject.NULL))
             }
             check(preferences.edit().putString("sessions", array.toString()).commit())
             next
@@ -84,9 +71,11 @@ class AlarmLogSessionStore(context: Context) {
         val array = JSONArray(preferences.getString("sessions", "[]") ?: "[]")
         return (0 until array.length()).map { index ->
             val row = array.getJSONObject(index)
-            AlarmLogSession(row.getString("id"), row.getInt("alarmId"), row.getLong("target"),
+            val id = row.getString("id")
+            AlarmLogSession(id, row.getInt("alarmId"), row.getLong("target"),
                 row.getLong("started"), AlarmLogPhase.valueOf(row.getString("phase")),
-                row.optLong("rawStop"), row.optLong("stabilityStop"), row.optLong("alarmSetAt", row.getLong("started")))
+                row.optLong("rawStop"), row.optLong("stabilityStop"), row.optLong("alarmSetAt", row.getLong("started")),
+                row.optLong("revision"), if (!row.has("serverId")) id else row.takeUnless { it.isNull("serverId") }?.getString("serverId"))
         }
     }
 

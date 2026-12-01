@@ -8,51 +8,56 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
-import androidx.core.content.ContextCompat
 import com.leejang.sleeptandard.Potch.AlarmLogPhase
 import com.leejang.sleeptandard.Potch.AlarmLogSession
 import com.leejang.sleeptandard.Potch.AlarmLogSessionStore
 import com.leejang.sleeptandard.Potch.PotchBleForegroundService
 
-/** Each dismissed alarm owns its deadline; an old alarm cannot close a new alarm's files. */
+/** A deadline owns one additional-sensing window, even when a session is resumed and canceled again. */
 class PotchPostAlarmStopReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val id = intent.getStringExtra(EXTRA_LOG_SESSION_ID) ?: return
         val session = AlarmLogSessionStore(context).load().find { it.id == id } ?: return
-        if (session.phase != AlarmLogPhase.POST_ALARM) return
+        val revision = intent.getLongExtra(EXTRA_REVISION, 0L)
+        if (!session.isAdditionalSensing || session.revision != revision) return
+        if (intent.action == ACTION_SAVE_NOW) {
+            PotchBleForegroundService.finishAdditionalSensing(context, id, revision, immediate = true)
+            return
+        }
         if (System.currentTimeMillis() < session.rawStopAtMillis) {
             arm(context, session)
             return
         }
-        ContextCompat.startForegroundService(context, Intent(context, PotchBleForegroundService::class.java).apply {
-            action = PotchBleForegroundService.ACTION_FINISH_POST_ALARM_LOGGING
-            putExtra(EXTRA_LOG_SESSION_ID, id)
-        })
+        PotchBleForegroundService.finishAdditionalSensing(context, id, revision)
     }
 
     companion object {
         const val EXTRA_LOG_SESSION_ID = "extra_log_session_id"
-        const val POST_ALARM_COLLECTION_MILLIS = AlarmLogSession.POST_ALARM_MILLIS
+        const val EXTRA_REVISION = "extra_sensing_revision"
+        private const val ACTION_SAVE_NOW = "com.leejang.sleeptandard.action.SAVE_POTCH_NOW"
+
+        fun saveNowIntent(context: Context, session: AlarmLogSession): PendingIntent =
+            PendingIntent.getBroadcast(context, 200_002, deadlineIntent(context, session).apply {
+                action = ACTION_SAVE_NOW
+            }, PendingIntent.FLAG_IMMUTABLE)
 
         fun schedule(context: Context, alarmId: Int, sessionId: String?) {
             val store = AlarmLogSessionStore(context)
             val id = sessionId ?: store.load().lastOrNull {
                 it.alarmId == alarmId && it.phase == AlarmLogPhase.RINGING
             }?.id ?: return
-            val session = store.dismiss(id) ?: return
-            if (session.phase != AlarmLogPhase.POST_ALARM) return
+            val session = store.dismiss(id, PotchBleForegroundService.isSensingConnected()) ?: return
+            onSensingChanged(context, session)
+        }
+
+        fun onSensingChanged(context: Context, session: AlarmLogSession) {
+            if (session.isAdditionalSensing) arm(context, session)
             PotchBleForegroundService.requestSyncAlarmLogging(context)
-            arm(context, session)
         }
 
         fun arm(context: Context, session: AlarmLogSession) {
             val manager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
-            val intent = Intent(context, PotchPostAlarmStopReceiver::class.java).apply {
-                action = "com.leejang.sleeptandard.action.STOP_POTCH_AFTER_ALARM"
-                data = Uri.parse("potch-log://post-alarm/${session.id}")
-                putExtra(EXTRA_LOG_SESSION_ID, session.id)
-            }
-            val pending = PendingIntent.getBroadcast(context, 200_001, intent,
+            val pending = PendingIntent.getBroadcast(context, 200_001, deadlineIntent(context, session),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
             val trigger = SystemClock.elapsedRealtime() +
                 (session.rawStopAtMillis - System.currentTimeMillis()).coerceAtLeast(0L)
@@ -62,5 +67,20 @@ class PotchPostAlarmStopReceiver : BroadcastReceiver() {
                 manager.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, trigger, pending)
             }
         }
+
+        fun cancel(context: Context, session: AlarmLogSession) {
+            val pending = PendingIntent.getBroadcast(context, 200_001, deadlineIntent(context, session),
+                PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE) ?: return
+            (context.getSystemService(Context.ALARM_SERVICE) as AlarmManager).cancel(pending)
+            pending.cancel()
+        }
+
+        private fun deadlineIntent(context: Context, session: AlarmLogSession) =
+            Intent(context, PotchPostAlarmStopReceiver::class.java).apply {
+                action = "com.leejang.sleeptandard.action.STOP_POTCH_AFTER_ALARM"
+                data = Uri.parse("potch-log://post-alarm/${session.id}/${session.revision}")
+                putExtra(EXTRA_LOG_SESSION_ID, session.id)
+                putExtra(EXTRA_REVISION, session.revision)
+            }
     }
 }

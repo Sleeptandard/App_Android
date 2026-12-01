@@ -59,6 +59,7 @@ import androidx.core.content.ContextCompat
 import com.leejang.sleeptandard.Component.neumorphicBackground
 import com.leejang.sleeptandard.Potch.DiscoveredPotch
 import com.leejang.sleeptandard.Potch.PotchBleViewModel
+import com.leejang.sleeptandard.Potch.PotchServiceStateHolder
 import com.leejang.sleeptandard.ui.theme.AppIcons
 import com.leejang.sleeptandard.ui.theme.Key
 import com.leejang.sleeptandard.ui.theme.SkyBlue
@@ -74,6 +75,7 @@ fun PotchScreen(
     val context = LocalContext.current
     val bleState by potchViewModel.bleState.collectAsState()
     val processorState by potchViewModel.processorState.collectAsState()
+    val sensingState by PotchServiceStateHolder.sensingState.collectAsState()
     val latestData = processorState.lastParsedData
     var showConnectionSheet by remember { mutableStateOf(openConnectionSheetInitially) }
     var selectedAddress by remember { mutableStateOf<String?>(null) }
@@ -241,13 +243,15 @@ fun PotchScreen(
 
         Spacer(Modifier.weight(1f))
 
+        val canChangeConnection = sensingState.isAdditional || !sensingState.hasAlarmRecording ||
+            (!isPotchConnected && !bleState.isReconnecting)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(60.dp)
                 .clip(RoundedCornerShape(30.dp))
                 .background(SkyBlue)
-                .clickable {
+                .clickable(enabled = canChangeConnection) {
                     if (isPotchConnected || bleState.isReconnecting) {
                         potchViewModel.disconnect()
                     } else {
@@ -271,6 +275,9 @@ fun PotchScreen(
         ) {
             Text(
                 text = when {
+                    sensingState.isAdditional -> "지금 저장하고 종료"
+                    sensingState.hasAlarmRecording && isPotchConnected -> "데이터 수신 중"
+                    sensingState.hasAlarmRecording && bleState.isReconnecting -> "자동 재연결 대기 중"
                     bleState.isReconnecting -> "재연결 취소"
                     isPotchConnected -> "연결 해제"
                     else -> "연결하기"

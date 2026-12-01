@@ -53,13 +53,12 @@ class AlarmLogSessionPolicyTest {
         assertEquals(stopped, AlarmLogSessionPolicy.dismiss(stopped, "a", 950_000L))
     }
 
-    @Test fun oldDeadlineCannotDisconnectNewAlarmAndBothRawWindowsCanOverlap() {
+    @Test fun rearmingAfterDismissalStartsDistinctFilesAndClosesOldTail() {
         val tail = AlarmLogSessionPolicy.dismiss(AlarmLogSessionPolicy.ring(scheduled(), 7, 900_000L), "a", 910_000L)
-        val next = AlarmLogSessionPolicy.schedule(tail, 7, 2_000_000L, 920_000L, "b")
-        assertEquals(2, next.count { it.recordsRaw(930_000L) })
-        assertEquals(1, next.count { it.recordsStability })
-        assertFalse(AlarmLogSessionPolicy.shouldDisconnectAfterTail(next, "a", 1_210_000L))
-        assertTrue(AlarmLogSessionPolicy.shouldDisconnectAfterTail(tail, "a", 1_210_000L))
+        val next = AlarmLogSessionPolicy.schedule(tail, 7, 2_000_000L, 920_000L, "b", connected = true)
+        assertEquals("b", next.single { it.recordsRaw(930_000L) }.id)
+        assertEquals(AlarmLogPhase.CLOSED, next.first().phase)
+        assertEquals(next, AlarmLogSessionPolicy.finishAdditional(next, "a", tail.single().revision, 1_210_000L, false))
     }
 
     @Test fun newAlarmAfterCancellationCreatesNewFiles() {
@@ -88,6 +87,31 @@ class AlarmLogSessionPolicyTest {
     @Test fun staleRingAndDismissAreIgnored() {
         assertEquals(scheduled(), AlarmLogSessionPolicy.ring(scheduled(), 7, 123L))
         assertEquals(scheduled(), AlarmLogSessionPolicy.dismiss(scheduled(), "a", 123L))
-        assertFalse(AlarmLogSessionPolicy.shouldDisconnectAfterTail(scheduled(), "missing", Long.MAX_VALUE))
+        assertEquals(scheduled(), AlarmLogSessionPolicy.finishAdditional(scheduled(), "a", 0, Long.MAX_VALUE, true))
+    }
+
+    @Test fun rearmingWithinFiveMinutesResumesSameFilesAndIgnoresPreviousDeadline() {
+        val firstTail = AlarmLogSessionPolicy.cancel(scheduled(), 900_000L, 2_000L, connected = true).single()
+        assertTrue(firstTail.recordsStability)
+        assertTrue(firstTail.recordsRaw(301_999L))
+        val resumed = AlarmLogSessionPolicy.schedule(listOf(firstTail), 7, 950_000L, 301_999L, "b", connected = true)
+        assertEquals("a", resumed.single().id)
+        assertEquals(start, resumed.single().alarmSetAtMillis)
+        assertEquals(AlarmLogPhase.SCHEDULED, resumed.single().phase)
+        val nextTail = AlarmLogSessionPolicy.cancel(resumed, 950_000L, 302_100L, connected = true)
+        assertEquals(nextTail, AlarmLogSessionPolicy.finishAdditional(nextTail, "a", firstTail.revision, 302_200L, true))
+        val revision = nextTail.single().revision
+        assertEquals(nextTail, AlarmLogSessionPolicy.finishAdditional(nextTail, "a", revision, 602_099L, false))
+        assertEquals(AlarmLogPhase.CLOSED,
+            AlarmLogSessionPolicy.finishAdditional(nextTail, "a", revision, 602_100L, false).single().phase)
+    }
+
+    @Test fun deadlineOrImmediateStopOrMissingConnectionPreventsResume() {
+        val tail = AlarmLogSessionPolicy.cancel(scheduled(), 900_000L, 2_000L, connected = true)
+        val ended = AlarmLogSessionPolicy.finishAdditional(tail, "a", tail.single().revision, 3_000L, true)
+        assertEquals(3_000L, ended.single().rawStopAtMillis)
+        assertEquals("b", AlarmLogSessionPolicy.schedule(ended, 7, 950_000L, 4_000L, "b", connected = true).last().id)
+        assertEquals("b", AlarmLogSessionPolicy.schedule(tail, 7, 950_000L, 4_000L, "b").last().id)
+        assertEquals("b", AlarmLogSessionPolicy.schedule(tail, 7, 950_000L, 302_000L, "b", connected = true).last().id)
     }
 }

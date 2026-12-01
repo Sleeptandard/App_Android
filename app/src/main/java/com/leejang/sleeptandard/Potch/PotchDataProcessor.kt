@@ -591,9 +591,9 @@ class PotchDataProcessor(
     }
 
     @Synchronized
-    fun reset() {
+    fun reset(keepHardware: Boolean = false) {
         resetV640Stream()
-        v640Hardware = false
+        if (!keepHardware) v640Hardware = false
         v640LastOptical = null
         burstPackets.clear()
         greenPpgBuffer.clear()

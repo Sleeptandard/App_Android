@@ -60,6 +60,8 @@ import com.leejang.sleeptandard.Potch.MetricEvidence
 import com.leejang.sleeptandard.Potch.PpgRespirationGraphData
 import com.leejang.sleeptandard.Potch.PotchBleState
 import com.leejang.sleeptandard.Potch.PotchBleViewModel
+import com.leejang.sleeptandard.Potch.PotchSensingState
+import com.leejang.sleeptandard.Potch.PotchServiceStateHolder
 import com.leejang.sleeptandard.Potch.PotchV640Packet
 import com.leejang.sleeptandard.Potch.SensorData
 import com.leejang.sleeptandard.Potch.SleepStagePotch
@@ -79,6 +81,7 @@ fun ExperimentScreen(
     goPotchConnectionScreen: () -> Unit = {}
 ) {
     val bleState by viewModel.bleState.collectAsState()
+    val sensingState by PotchServiceStateHolder.sensingState.collectAsState()
     val processorState by viewModel.processorState.collectAsState()
     val internalLogFiles by viewModel.internalLogFiles.collectAsState()
     val lastExportMessage by viewModel.lastExportMessage.collectAsState()
@@ -273,6 +276,7 @@ fun ExperimentScreen(
 
         ConnectionSection(
             bleState = bleState,
+            sensingState = sensingState,
             onConnect = {
                 connectionRequested = true
                 viewModel.startRegisteredConnection()
@@ -375,6 +379,7 @@ fun ExperimentScreen(
 @Composable
 private fun ConnectionSection(
     bleState: PotchBleState,
+    sensingState: PotchSensingState,
     onConnect: () -> Unit,
     onDisconnect: () -> Unit,
     onRemoveRegisteredPotch: () -> Unit,
@@ -382,6 +387,7 @@ private fun ConnectionSection(
 ) {
     SectionCard("BLE 연결") {
         StatusLine("상태", when {
+            sensingState.isAdditional -> "추가 센싱 중"
             bleState.isNotificationReady -> "연결됨"
             bleState.isReconnecting -> "자동 재연결 대기 중"
             bleState.isScanning -> "검색 중"
@@ -410,7 +416,11 @@ private fun ConnectionSection(
                 "연결", onConnect, Modifier.weight(1f),
                 enabled = !bleState.isConnected && !bleState.isConnecting && !bleState.isScanning && !bleState.isReconnecting
             )
-            ActionButton("종료·저장", onDisconnect, Modifier.weight(1f))
+            if (sensingState.isAdditional) {
+                ActionButton("지금 저장하고 종료", onDisconnect, Modifier.weight(1f))
+            } else if (!sensingState.hasAlarmRecording) {
+                ActionButton("연결 해제", onDisconnect, Modifier.weight(1f))
+            }
         }
         Row(
             modifier = Modifier.fillMaxWidth(),

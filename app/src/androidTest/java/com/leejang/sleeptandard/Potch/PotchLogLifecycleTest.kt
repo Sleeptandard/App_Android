@@ -1,9 +1,17 @@
 package com.leejang.sleeptandard.Potch
 
+import android.app.ActivityManager
+import android.app.Notification
+import android.app.NotificationManager
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.Intent
 import android.content.SharedPreferences
+import android.os.SystemClock
 import androidx.test.platform.app.InstrumentationRegistry
+import com.leejang.sleeptandard.ClassFile.PotchAlarmMonitorReceiver
+import com.leejang.sleeptandard.ClassFile.PotchPostAlarmStopReceiver
+import com.leejang.sleeptandard.Prefs.AlarmPreferences
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
@@ -111,7 +119,11 @@ class PotchLogLifecycleTest {
     @Test fun sessionMetadataAndStabilityIdentitySurviveRecreation() {
         val store = AlarmLogSessionStore(context)
         val now = System.currentTimeMillis()
-        val active = store.bindServerSession(1, now + 3_600_000L, UUID.randomUUID().toString(), now).last()
+        val local = store.schedule(1, now + 3_600_000L, now, connected = false)
+        val serverId = UUID.randomUUID().toString()
+        val active = store.bindServerSession(local.id, serverId).single()
+        assertEquals(local.id, active.id)
+        assertEquals(serverId, active.serverSessionId)
         val first = logger()
         first.syncAlarmFiles(listOf(active))
         val path = first.getWorkingStabilityEpisodeLogPath()
@@ -119,7 +131,7 @@ class PotchLogLifecycleTest {
         val rawPath = first.getWorkingLogPath()
         first.closeHandlesForRecovery()
         store.ring(active.alarmId, active.targetTimeMillis)
-        val dismissed = store.dismiss(active.id)!!
+        val dismissed = store.dismiss(active.id, connected = true)!!
         assertEquals(dismissed, AlarmLogSessionStore(context).load().last())
         val restored = logger()
         assertEquals(path, restored.getWorkingStabilityEpisodeLogPath())
@@ -128,6 +140,133 @@ class PotchLogLifecycleTest {
         assertTrue(File(path!!).name in exported)
         restored.logRawPacket(dismissed.stabilityStopAtMillis, packet)
         assertEquals(rawPath, restored.getWorkingLogPath())
+    }
+
+    @Test fun cancelAndRearmAppendV640AndBothCsvLogsToTheOriginalFiles() {
+        val logger = logger()
+        val processor = PotchDataProcessor(dataLogger = logger)
+        val now = System.currentTimeMillis()
+        val original = session.copy(startedAtMillis = now, alarmSetAtMillis = now)
+        logger.syncAlarmFiles(listOf(original), now)
+        processor.processIncomingData(sensorPacket(0x6E, 163))
+        processor.processV640Tick()
+        val frame = requireNotNull(processor.state.value.v640Frame)
+        val score = processor.state.value.arousalState
+        val raw = File(requireNotNull(logger.getWorkingLogPath()))
+        val initialBytes = raw.length()
+        val firstFiles = PotchDataLogger.listInternalLogFiles(context).map { it.name }.toSet()
+
+        val tail = AlarmLogSessionPolicy.cancel(listOf(original), original.targetTimeMillis,
+            now + 1_000L, connected = true).single()
+        logger.syncAlarmFiles(listOf(tail), now + 1_000L)
+        logger.logV640RawPacket(now + 1_500L, sensorPacket(0x6E, 163))
+        logger.logV640DpFrame(now + 1_500L, frame, 64)
+        logger.logPreAicScores(now + 1_500L, score)
+        val resumed = AlarmLogSessionPolicy.schedule(listOf(tail), 1, now + 60_000L,
+            now + 2_000L, "new-id", connected = true)
+        logger.syncAlarmFiles(resumed, now + 2_000L)
+        logger.logV640RawPacket(now + 2_500L, sensorPacket(0x6E, 163))
+        logger.logV640DpFrame(now + 2_500L, frame, 64)
+        logger.logPreAicScores(now + 2_500L, score)
+
+        assertEquals(raw.absolutePath, logger.getWorkingLogPath())
+        assertEquals(initialBytes + 2 * (163 + 10), raw.length())
+        assertEquals(firstFiles, PotchDataLogger.listInternalLogFiles(context).map { it.name }.toSet())
+        for (format in listOf(PotchDpFeatureLog, PotchPreAicScoreLog)) {
+            val csv = raw.resolveSibling(format.fileName(now))
+            assertEquals(4, csv.readLines().size)
+            assertEquals((now + 2_500L).toString(), csv.readLines().last().substringBefore(','))
+        }
+        assertTrue(exported.isEmpty())
+    }
+
+    @Test fun bindingServerIdKeepsWorkingFileAndUsesUploadNameAtClosure() {
+        val logger = logger()
+        val local = session.copy(id = "local-${UUID.randomUUID()}", serverSessionId = null)
+        logger.syncAlarmFiles(listOf(local), 1_000L)
+        logger.logRawPacket(2_000L, packet)
+        val raw = File(requireNotNull(logger.getWorkingLogPath()))
+        val bound = local.copy(serverSessionId = UUID.randomUUID().toString())
+        logger.syncAlarmFiles(listOf(bound), 3_000L)
+        assertEquals(raw.absolutePath, logger.getWorkingLogPath())
+        logger.syncAlarmFiles(listOf(bound.close(4_000L)), 4_000L)
+        val uploaded = raw.resolveSibling(raw.name.replace(local.id, requireNotNull(bound.serverSessionId)))
+        assertFalse(raw.exists())
+        assertTrue(uploaded.name in exported)
+        assertArrayEquals(packet, uploaded.readBytes().copyOfRange(8, 150))
+    }
+
+    @Test fun notificationSaveStopsServiceAndStaleRequestsCannotPostItAgain() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val app = instrumentation.targetContext
+        val manager = app.getSystemService(NotificationManager::class.java)
+        val activityManager = app.getSystemService(ActivityManager::class.java)
+        val alarmPrefs = AlarmPreferences(app)
+        val store = AlarmLogSessionStore(app)
+        assertFalse(alarmPrefs.isAlarmSet())
+        assertTrue(store.load().isEmpty())
+        val alarm = alarmPrefs.loadAlarm()
+        val now = System.currentTimeMillis()
+        val target = now + 600_000L
+        fun notification() = manager.activeNotifications.find { it.id == 3001 }?.notification
+        @Suppress("DEPRECATION")
+        fun serviceIsRunning() = activityManager.getRunningServices(Int.MAX_VALUE).any {
+            it.service.className == PotchBleForegroundService::class.java.name
+        }
+        fun await(message: String, condition: () -> Boolean) {
+            val deadline = SystemClock.elapsedRealtime() + 30_000L
+            do {
+                if (condition()) return
+                SystemClock.sleep(25)
+            } while (SystemClock.elapsedRealtime() < deadline)
+            fail(message)
+        }
+
+        try {
+            instrumentation.runOnMainSync {
+                alarmPrefs.saveAlarm(alarm, target)
+                store.schedule(alarm.id, target, now, connected = false)
+                PotchAlarmMonitorReceiver.startMonitoring(app, alarm.id, target)
+            }
+            await("Scheduled alarm service should post a foreground notification") { notification() != null }
+            assertTrue(notification()?.actions.isNullOrEmpty())
+            instrumentation.runOnMainSync {
+                PotchBleForegroundService.requestStopAlarmMonitoring(app, target)
+                alarmPrefs.clearAlarm()
+                // The emulator has no Potch. Feed the service a persisted additional-sensing transition.
+                val tail = requireNotNull(store.cancel(target, connected = true))
+                PotchPostAlarmStopReceiver.onSensingChanged(app, tail)
+            }
+            await("Additional sensing should offer immediate save") {
+                notification()?.extras?.getCharSequence(Notification.EXTRA_TEXT) == "추가 센싱 중" &&
+                    notification()?.actions?.singleOrNull() != null
+            }
+            val save = requireNotNull(notification()?.actions?.singleOrNull()?.actionIntent)
+            save.send()
+            await("Saving should remove the notification and close the recording") {
+                notification() == null && store.load().isEmpty() && !serviceIsRunning()
+            }
+
+            save.send()
+            instrumentation.runOnMainSync { PotchBleForegroundService.requestSyncAlarmLogging(app) }
+            val observeUntil = SystemClock.elapsedRealtime() + 750L
+            while (SystemClock.elapsedRealtime() < observeUntil) {
+                assertNull("A stale request reposted the notification", notification())
+                assertFalse("A stale request restarted the service", serviceIsRunning())
+                SystemClock.sleep(25L)
+            }
+        } finally {
+            instrumentation.runOnMainSync {
+                app.stopService(Intent(app, PotchBleForegroundService::class.java))
+                PotchBleForegroundService.requestStopAlarmMonitoring(app, target)
+                store.cancel(target)
+                store.load().filter { it.isAdditionalSensing }.forEach {
+                    PotchBleForegroundService.finishAdditionalSensing(app, it.id, it.revision, immediate = true)
+                }
+                PotchBleForegroundService.requestSyncAlarmLogging(app)
+                alarmPrefs.clearAlarm()
+            }
+        }
     }
 
     @Test fun recoveryDropsOnlyIncompleteTrailingRecord() {

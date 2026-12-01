@@ -115,7 +115,8 @@ class PotchBleManager(
     // BLE characteristic으로 들어온 raw byte 데이터를 실제 센서 데이터로 파싱하는 클래스
     private val dataProcessor: PotchDataProcessor,
     private val dataLogger: PotchDataLogger,
-    private val onConnectionSessionEnded: () -> Unit = {}
+    private val onConnectionSessionEnded: () -> Unit = {},
+    private val mayReconnect: () -> Boolean = { true }
 ) {
     private val TAG = "PotchBleManager"
 
@@ -1578,7 +1579,7 @@ class PotchBleManager(
     @SuppressLint("MissingPermission")
     private fun recoverConnection(reason: String, keepAutoConnect: Boolean = false, retry: Boolean = true) {
         val device = targetDevice
-        val canAutoConnect = retry && !manualDisconnect && device != null &&
+        val canAutoConnect = retry && !manualDisconnect && device != null && mayReconnect() &&
             device.address == registeredTargetAddress && hasBlePermissions() && bluetoothAdapter?.isEnabled == true
         if (keepAutoConnect && canAutoConnect) {
             _state.update {

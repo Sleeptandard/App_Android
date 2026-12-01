@@ -10,6 +10,13 @@ object PotchServiceStateHolder {
     private val _processorState = MutableStateFlow(DataProcessorState())
     val processorState: StateFlow<DataProcessorState> = _processorState
 
+    private val _sensingState = MutableStateFlow(PotchSensingState())
+    val sensingState: StateFlow<PotchSensingState> = _sensingState
+
+    internal fun setSensingState(hasAlarmRecording: Boolean, isAdditional: Boolean) {
+        _sensingState.value = PotchSensingState(hasAlarmRecording, isAdditional)
+    }
+
     private val _readyStreamingAllowed = MutableStateFlow(false)
     internal val readyStreamingAllowed: StateFlow<Boolean> = _readyStreamingAllowed
 
@@ -39,3 +46,5 @@ object PotchServiceStateHolder {
         _sleepStage.value = SleepStagePotch.UNKNOWN
     }
 }
+
+data class PotchSensingState(val hasAlarmRecording: Boolean = false, val isAdditional: Boolean = false)
