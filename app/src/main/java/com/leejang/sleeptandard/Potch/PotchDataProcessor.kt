@@ -781,6 +781,7 @@ class PotchDataProcessor(
         )
         val displayBpm = frame.hr10s.takeIf { it.isFinite() }?.roundToInt()
         val now = System.currentTimeMillis()
+        dataLogger?.logV640DpFrame(now, frame, chunk.imu.size)
         val counters = _state.value
         val diagnostics = HeartRateDiagnostics(
             processingState = diagnosticState,

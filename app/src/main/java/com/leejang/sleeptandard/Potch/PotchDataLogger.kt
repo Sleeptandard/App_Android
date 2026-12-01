@@ -52,6 +52,7 @@ class PotchDataLogger(context: Context, private val closedFileExporter: ((File) 
     private data class RawOutput(val file: File, val stream: FileOutputStream)
     private class RawSession(var session: AlarmLogSession) {
         val outputs = mutableMapOf<RawFormat, RawOutput>()
+        var dpFeatureOutput: RawOutput? = null
     }
     private val rawSessions = mutableMapOf<String, RawSession>()
     private val preferences = appContext.getSharedPreferences("potch_log_files", Context.MODE_PRIVATE)
@@ -234,6 +235,7 @@ class PotchDataLogger(context: Context, private val closedFileExporter: ((File) 
         for (id in stopped) {
             val current = rawSessions.remove(id) ?: continue
             finishRawFiles(current.session, current.outputs)
+            finishDpFeatures(current.session, current.dpFeatureOutput)
         }
         desiredRaw.forEach { (id, session) ->
             rawSessions.getOrPut(id) { RawSession(session) }.session = session
@@ -249,7 +251,10 @@ class PotchDataLogger(context: Context, private val closedFileExporter: ((File) 
         }
         // Closed/expired sessions may have been restored with no in-memory file handles.
         sessions.forEach { session ->
-            if (!session.recordsRaw(nowMillis) && session.id !in stopped) finishRawFiles(session)
+            if (!session.recordsRaw(nowMillis) && session.id !in stopped) {
+                finishRawFiles(session)
+                finishDpFeatures(session)
+            }
             if (!session.recordsStability) exportClosed(alarmFile(session, "potch_stability_episode_log", "csv"))
         }
     }
@@ -297,6 +302,48 @@ class PotchDataLogger(context: Context, private val closedFileExporter: ((File) 
         if (rawSessions.isEmpty()) return
         val record = PotchV640RawLog.encodeRecord(phoneTimeMillis, rawPacket) ?: return
         writeRawRecord(phoneTimeMillis, RawFormat.V640, record)
+    }
+
+    @Synchronized
+    internal fun logV640DpFrame(phoneTimeMillis: Long, frame: V640DpFrame, imuSampleCount: Int) {
+        if (rawSessions.isEmpty()) return
+        val row = PotchDpFeatureLog.encodeRow(phoneTimeMillis, frame, imuSampleCount)
+        for (raw in rawSessions.values) {
+            if (!raw.session.recordsRaw(phoneTimeMillis)) continue
+            runCatching {
+                val output = raw.dpFeatureOutput ?: openDpFeatures(raw.session).also { raw.dpFeatureOutput = it }
+                output.stream.write(row)
+            }.onFailure { error ->
+                raw.dpFeatureOutput?.let { runCatching { it.stream.close() } }
+                raw.dpFeatureOutput = null
+                logDebug("PotchDataLogger", "DP feature 기록 실패: ${error.message}", "E")
+            }
+        }
+    }
+
+    private fun openDpFeatures(session: AlarmLogSession): RawOutput {
+        val key = "dp_feature_file_${session.id}"
+        val file = preferences.getString(key, null)?.let { File(logDirectory(), it) }
+            ?: uniqueTarget(logDirectory(), PotchDpFeatureLog.fileName(session.alarmSetAtMillis)).also {
+                check(preferences.edit().putString(key, it.name).commit())
+            }
+        check(!PotchLogExporter.isClosed(appContext, file.name)) { "DP feature log already closed: ${file.name}" }
+        PotchDpFeatureLog.prepareForAppend(file)
+        return RawOutput(file, FileOutputStream(file, true))
+    }
+
+    private fun finishDpFeatures(session: AlarmLogSession, output: RawOutput? = null) {
+        val file = output?.file ?: preferences.getString("dp_feature_file_${session.id}", null)?.let {
+            File(logDirectory(), it)
+        } ?: return
+        runCatching {
+            output?.stream?.close()
+            if (!file.isFile || PotchLogExporter.isClosed(appContext, file.name)) return
+            if (output == null) PotchDpFeatureLog.prepareForAppend(file)
+            if (file.length() > PotchDpFeatureLog.header.length) exportClosed(file)
+        }.onFailure { error ->
+            logDebug("PotchDataLogger", "DP feature 로그 종료 실패: ${error.message}", "E")
+        }
     }
 
     private fun writeRawRecord(phoneTimeMillis: Long, format: RawFormat, record: ByteArray) {
@@ -503,6 +550,7 @@ class PotchDataLogger(context: Context, private val closedFileExporter: ((File) 
     fun closeHandlesForRecovery() {
         rawSessions.values.forEach { raw ->
             raw.outputs.values.forEach { runCatching { it.stream.close() } }
+            raw.dpFeatureOutput?.let { runCatching { it.stream.close() } }
         }
         rawSessions.clear()
         // Persistent identities remain: a service restart appends to these same files.

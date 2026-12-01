@@ -228,6 +228,41 @@ class PotchLogLifecycleTest {
         assertTrue(raw640.name in exported)
     }
 
+    @Test fun dpTicksWriteOneFeatureCsvAndResumeUntilTheAlarmTailEnds() {
+        val timedSession = session.copy(alarmSetAtMillis = 5_000L)
+        val first = logger()
+        val processor = PotchDataProcessor(dataLogger = first, elapsedRealtime = { 0L })
+        processor.processIncomingData(v640Packet(0x5A, 190))
+        processor.processV640Tick()
+        val name = PotchDpFeatureLog.fileName(timedSession.alarmSetAtMillis)
+        fun featureFile() = PotchDataLogger.listInternalLogFiles(context).find { it.name == name }
+        assertNull(featureFile())
+
+        first.syncAlarmFiles(listOf(timedSession), 1_000L)
+        processor.processIncomingData(v640Packet(0x6E, 163))
+        processor.processV640Tick()
+        val file = File(requireNotNull(featureFile()).absolutePath)
+        assertEquals(2, file.readLines().size)
+        first.closeHandlesForRecovery()
+        file.appendText("partial")
+
+        val second = logger()
+        val now = System.currentTimeMillis()
+        val tail = timedSession.copy(phase = AlarmLogPhase.RINGING).dismiss(now)
+        second.syncAlarmFiles(listOf(tail), now)
+        val frame = requireNotNull(processor.state.value.v640Frame)
+        second.logV640DpFrame(tail.rawStopAtMillis - 1L, frame, 64)
+        second.logV640DpFrame(tail.rawStopAtMillis, frame, 64)
+        second.syncAlarmFiles(listOf(tail), tail.rawStopAtMillis)
+
+        val rows = file.readLines()
+        assertEquals(3, rows.size)
+        assertEquals(PotchDpFeatureLog.header.trimEnd(), rows.first())
+        assertEquals((tail.rawStopAtMillis - 1L).toString(), rows.last().substringBefore(','))
+        assertTrue(rows[1].substringBefore(',').toLong() < rows.last().substringBefore(',').toLong())
+        assertTrue(name in exported)
+    }
+
     private fun v640Packet(type: Int, size: Int): ByteArray {
         val data = ByteArray(size)
         data[0] = 0xA5.toByte()

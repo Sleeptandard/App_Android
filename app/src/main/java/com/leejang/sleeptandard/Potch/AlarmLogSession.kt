@@ -10,7 +10,8 @@ data class AlarmLogSession(
     val startedAtMillis: Long,
     val phase: AlarmLogPhase = AlarmLogPhase.SCHEDULED,
     val rawStopAtMillis: Long = 0L,
-    val stabilityStopAtMillis: Long = 0L
+    val stabilityStopAtMillis: Long = 0L,
+    val alarmSetAtMillis: Long = startedAtMillis
 ) {
     fun recordsRaw(nowMillis: Long): Boolean = nowMillis >= startedAtMillis && phase != AlarmLogPhase.CLOSED &&
         (phase != AlarmLogPhase.POST_ALARM || nowMillis < rawStopAtMillis)
