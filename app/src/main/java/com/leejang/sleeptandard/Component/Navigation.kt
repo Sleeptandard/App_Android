@@ -507,7 +507,8 @@ fun AppNav(
     val currentRoute = navBackStackEntry?.destination?.route    // 최신 스택의 route를 가져옴 (현재 위치한 경로)
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val isReadyStreamingScreen = currentRoute == Screen.Home.route ||
-        currentRoute == Screen.Potch.route || currentRoute == Screen.PotchConnection.route
+        currentRoute == Screen.Potch.route || currentRoute == Screen.PotchConnection.route ||
+        currentRoute == Screen.Experiment.route
     DisposableEffect(lifecycle, isReadyStreamingScreen) {
         val observer = LifecycleEventObserver { owner, _ ->
             PotchServiceStateHolder.setReadyStreamingAllowed(

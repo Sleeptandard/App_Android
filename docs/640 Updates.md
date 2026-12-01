@@ -6,7 +6,7 @@ Android 앱의 Potch V640 전환 변경사항. 패킷과 원시 로그 형식은
 
 - `Potch Dev`와 `Potch640` 이름을 V640으로 식별한다. ATT MTU 247을 요청하며, 기존 Active 패킷은 MTU 193 이상, 자이로 포함 Active 패킷은 MTU 241 이상에서 수신할 수 있다. [PotchBleManager.kt](../app/src/main/java/com/leejang/sleeptandard/Potch/PotchBleManager.kt)
 - 사용자가 연결을 요청하면 즉시 연결을 시도한다. 등록된 팟치의 연결이 끊기면 Android `autoConnect`에 등록해 팟치가 다시 연결 가능한 상태가 될 때까지 대기한다. 연결이 성립한 뒤에는 서비스 탐색과 알림 구독의 기존 시간 제한을 적용한다. 직접 연결을 해제하거나 대기 중 등록을 제거하면 자동 연결 요청을 취소한다. [PotchBleManager.kt](../app/src/main/java/com/leejang/sleeptandard/Potch/PotchBleManager.kt)
-- 알림 구독 후 현재 화면과 수면 측정 상태에 맞춰 센서 모드를 설정한다. 수면 측정 중에는 화면과 앱 상태에 관계없이 Active(`0x20`)를 사용한다. 평소에는 포그라운드의 HomeScreen과 PotchScreen에서 Ready 스트리밍(`0x11`)을 사용하고, 다른 화면으로 이동하거나 앱이 백그라운드로 가면 Ready 스트리밍을 중지한다(`0x12`). 수면 측정이 끝나고 연결이 유지되면 Active를 중지한 뒤(`0x21`) 현재 화면의 모드로 전환한다. [PotchV640SensorMode.kt](../app/src/main/java/com/leejang/sleeptandard/Potch/PotchV640SensorMode.kt)
+- 알림 구독 후 현재 화면과 수면 측정 상태에 맞춰 센서 모드를 설정한다. 수면 측정 중에는 화면과 앱 상태에 관계없이 Active(`0x20`)를 사용한다. 평소에는 포그라운드의 HomeScreen, PotchScreen, ExperimentScreen에서 Ready 스트리밍(`0x11`)을 사용하고, 다른 화면으로 이동하거나 앱이 백그라운드로 가면 Ready 스트리밍을 중지한다(`0x12`). 수면 측정이 끝나고 연결이 유지되면 Active를 중지한 뒤(`0x21`) 현재 화면의 모드로 전환한다. [PotchV640SensorMode.kt](../app/src/main/java/com/leejang/sleeptandard/Potch/PotchV640SensorMode.kt)
 - 길이·헤더·CRC-16/CCITT-FALSE를 확인한다. PPG의 Green·Red·IR은 각각 19비트로 분리하고, ECG·호흡은 signed 24비트 big-endian으로 읽는다. ADS1292R 상태에서 RLD·RA·LA 전극 탈착을 읽고 배터리 충전 비트를 ADC 값과 분리한다. [PotchV640Packet.kt](../app/src/main/java/com/leejang/sleeptandard/Potch/PotchV640Packet.kt)
 
 | 모드 | 스트림 | 헤더 | 패킷 크기 | 패킷당 샘플 |
