@@ -77,6 +77,25 @@ internal class PotchDebugLog(
             Unit
         }
 
+    fun connectionEvent(
+        event: String,
+        detail: String = "",
+        flow: String? = null,
+        gatt: String? = null,
+        session: AlarmLogSession? = null
+    ) {
+        val sessionId = session?.id ?: preferences.getString(SESSION, null)
+        val message = buildString {
+            append("event=$event pid=$pid session=${sessionId ?: "-"}")
+            session?.let { append(" revision=${it.revision}") }
+            flow?.let { append(" flow=$it") }
+            gatt?.let { append(" gatt=$it") }
+            if (detail.isNotEmpty()) append(" ").append(detail.replace('\r', ' ').replace('\n', ' '))
+        }
+        Log.i(CONNECTION_TAG, message)
+        log(CONNECTION_TAG, message)
+    }
+
     fun finish(reason: String, export: (File) -> Unit): Unit = synchronized(lock) {
         if (!preferences.contains(FILE)) return@synchronized
         activeFile()?.let { file ->
@@ -142,6 +161,7 @@ internal class PotchDebugLog(
 
     private companion object {
         const val TAG = "PotchDebugLog"
+        const val CONNECTION_TAG = "PotchConnection"
         const val FILE = "ble_file"
         const val OWNER = "ble_owner"
         const val OWNER_SINCE = "ble_owner_since"
@@ -184,3 +204,11 @@ internal class PotchDebugLog(
         }
     }
 }
+
+internal data class PotchRecoveryTrace(
+    val source: String,
+    val id: String = newPotchConnectionId(),
+    val requestedAt: Long = System.currentTimeMillis()
+)
+
+internal fun newPotchConnectionId(): String = UUID.randomUUID().toString().substring(0, 12)

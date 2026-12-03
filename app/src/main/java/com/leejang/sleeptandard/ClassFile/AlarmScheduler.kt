@@ -7,6 +7,7 @@ import android.content.Intent
 import android.util.Log
 import com.leejang.sleeptandard.Potch.PotchBleForegroundService
 import com.leejang.sleeptandard.Potch.AlarmLogSessionStore
+import com.leejang.sleeptandard.Potch.PotchSessionEvents
 import com.leejang.sleeptandard.Prefs.AlarmPreferences
 import com.leejang.sleeptandard.backend.SleepSessionStartManager
 import java.util.Calendar
@@ -52,7 +53,9 @@ class AlarmScheduler(private val context: Context) {
             context = context,
             alarmId = alarm.id,
             targetTimeMillis = targetTime,
-            alarmSetAtMillis = alarmSetAtMillis
+            alarmSetAtMillis = alarmSetAtMillis,
+            sound = alarm.ringtoneUri,
+            vibration = alarm.vibrationEnabled
         )
 
         val monitoringStartTime = targetTime - MONITORING_WINDOW_MILLIS
@@ -104,7 +107,10 @@ class AlarmScheduler(private val context: Context) {
         preferences.clearScheduledTriggerTime()
         PotchBleForegroundService.requestStopAlarmMonitoring(context, targetTime)
         val session = AlarmLogSessionStore(context).cancel(targetTime, PotchBleForegroundService.isSensingConnected())
-        if (session != null) PotchPostAlarmStopReceiver.onSensingChanged(context, session)
+        if (session != null) {
+            PotchSessionEvents(context).cancelled(session, System.currentTimeMillis())
+            PotchPostAlarmStopReceiver.onSensingChanged(context, session)
+        }
         else PotchBleForegroundService.requestSyncAlarmLogging(context)
         Log.i(
             WTF_TAG,
@@ -117,7 +123,7 @@ class AlarmScheduler(private val context: Context) {
      * Called by the Potch service after a score strictly greater than 80 is observed.
      * The scheduled alarms are removed before the normal alarm receiver is invoked.
      */
-    fun triggerFromPotch(alarm: Alarm, targetTimeMillis: Long) {
+    fun triggerFromPotch(alarm: Alarm, targetTimeMillis: Long, score: Double) {
         Log.i(
             WTF_TAG,
             "Potch 조기 알람 트리거: alarmId=${alarm.id}, targetTimeMillis=$targetTimeMillis"
@@ -129,6 +135,7 @@ class AlarmScheduler(private val context: Context) {
             createRingIntent(context, alarm).apply {
                 putExtra(EXTRA_TARGET_TIME_MILLIS, targetTimeMillis)
                 putExtra(EXTRA_TRIGGER_SOURCE, TRIGGER_SOURCE_POTCH_EARLY)
+                putExtra(EXTRA_TRIGGER_SCORE, score)
             }
         )
     }
@@ -217,6 +224,7 @@ class AlarmScheduler(private val context: Context) {
         const val EXTRA_VOLUME = "volume"
         const val EXTRA_VIBRATION_ENABLED = "vibrationEnabled"
         const val EXTRA_TRIGGER_SOURCE = "triggerSource"
+        const val EXTRA_TRIGGER_SCORE = "triggerScore"
         const val TRIGGER_SOURCE_POTCH_EARLY = "POTCH_EARLY"
         const val TRIGGER_SOURCE_TARGET_TIME = "TARGET_TIME"
 

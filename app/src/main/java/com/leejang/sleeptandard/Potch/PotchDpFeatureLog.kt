@@ -13,13 +13,16 @@ internal object PotchDpFeatureLog : PotchAlarmCsvFormat(
     "dp_hr_delta_3min_bpm", "dp_rr_delta_3min_brpm",
     "imu_micro_0_5_to_5hz_var_g2", "imu_micro_max_axis_delta_g", "imu_micro_event_ge_0_05g"
 ) {
-    fun encodeRow(phoneTimeMillis: Long, frame: V640DpFrame, imuSampleCount: Int): ByteArray {
+    fun encodeRow(phoneTimeMillis: Long, frame: V640DpFrame, imuSampleCount: Int): ByteArray =
+        encodeValues(phoneTimeMillis, values(frame, imuSampleCount))
+
+    fun values(frame: V640DpFrame, imuSampleCount: Int): List<Double?> {
         // DP can display PPG-derived HR when ECG is unavailable. The ECG columns require ECG HR.
         val ecgHr = frame.hrSource == 1.0
         val respirationAvailable = frame.leadOffFlag == 0.0
         val activityAvailable = imuSampleCount >= 4
         val microMovementAvailable = imuSampleCount >= 2
-        val features = listOf(
+        return listOf(
             frame.hr30s.takeIf { ecgHr }, frame.hr10s.takeIf { ecgHr }, frame.hrBurstPct.takeIf { ecgHr && frame.hr10s.isFinite() },
             frame.hrvRmssd30s, frame.hrvRmssd180s, frame.hrvSdnn180s, frame.hrvLfHf180s,
             frame.respRr60s.takeIf { respirationAvailable }, frame.respRrvRmssd180s, frame.respRrvSdbb180s,
@@ -34,6 +37,5 @@ internal object PotchDpFeatureLog : PotchAlarmCsvFormat(
             frame.accMicroVar.takeIf { microMovementAvailable }, frame.accMicroMaxDeltaG.takeIf { microMovementAvailable },
             frame.accMicroEvent.takeIf { microMovementAvailable }
         )
-        return encodeValues(phoneTimeMillis, features)
     }
 }

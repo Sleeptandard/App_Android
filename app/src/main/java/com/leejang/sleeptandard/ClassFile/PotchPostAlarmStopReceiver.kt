@@ -12,6 +12,7 @@ import com.leejang.sleeptandard.Potch.AlarmLogPhase
 import com.leejang.sleeptandard.Potch.AlarmLogSession
 import com.leejang.sleeptandard.Potch.AlarmLogSessionStore
 import com.leejang.sleeptandard.Potch.PotchBleForegroundService
+import com.leejang.sleeptandard.Potch.PotchSessionEvents
 
 /** A deadline owns one additional-sensing window, even when a session is resumed and canceled again. */
 class PotchPostAlarmStopReceiver : BroadcastReceiver() {
@@ -41,13 +42,15 @@ class PotchPostAlarmStopReceiver : BroadcastReceiver() {
                 action = ACTION_SAVE_NOW
             }, PendingIntent.FLAG_IMMUTABLE)
 
-        fun schedule(context: Context, alarmId: Int, sessionId: String?) {
+        fun schedule(context: Context, alarmId: Int, sessionId: String?): String? {
             val store = AlarmLogSessionStore(context)
-            val id = sessionId ?: store.load().lastOrNull {
-                it.alarmId == alarmId && it.phase == AlarmLogPhase.RINGING
-            }?.id ?: return
-            val session = store.dismiss(id, PotchBleForegroundService.isSensingConnected()) ?: return
+            val id = store.load().lastOrNull {
+                it.phase == AlarmLogPhase.RINGING && (if (sessionId == null) it.alarmId == alarmId else it.id == sessionId)
+            }?.id ?: return null
+            val session = store.dismiss(id, PotchBleForegroundService.isSensingConnected()) ?: return null
+            PotchSessionEvents(context).dismissed(session, System.currentTimeMillis())
             onSensingChanged(context, session)
+            return id
         }
 
         fun onSensingChanged(context: Context, session: AlarmLogSession) {

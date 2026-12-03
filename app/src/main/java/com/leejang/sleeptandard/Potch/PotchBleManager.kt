@@ -33,6 +33,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 
 /**
@@ -193,6 +194,13 @@ class PotchBleManager(
     private data class RssiSample(val dbm: Int, val atMillis: Long, val elapsedMillis: Long)
     private var lastRssiSample: RssiSample? = null
     @Volatile private var lastNotificationElapsedMillis: Long? = null
+    private data class GattLog(val flow: String, val id: String = newPotchConnectionId())
+    private class NotificationLog(val gatt: GattLog, val subscribedAt: Long) {
+        val first = AtomicBoolean()
+        val firstActive = AtomicBoolean()
+    }
+    private var gattLog: GattLog? = null
+    @Volatile private var notificationLog: NotificationLog? = null
     private var targetV640Mode = PotchV640SensorMode.READY_IDLE
     private var commandWriteInFlight = false
     private var pendingV640Command: PotchV640ModeCommand? = null
@@ -227,6 +235,11 @@ class PotchBleManager(
      * Activity context를 잡고 있으면 메모리 누수 위험이 있다.
      */
     private val appContext = context.applicationContext
+    private val connectionLog = PotchDebugLog(appContext)
+    private val sessionEvents = PotchSessionEvents(appContext)
+
+    private fun logGattEvent(event: String, message: String, trace: GattLog? = gattLog) =
+        connectionLog.connectionEvent(event, message, flow = trace?.flow, gatt = trace?.id)
 
     private var notificationSetup: PotchNotificationSetup? = null
     private var setupTimeout: Runnable? = null
@@ -551,7 +564,9 @@ class PotchBleManager(
         ) = onActiveGatt(gatt) {
             if (newState == BluetoothProfile.STATE_DISCONNECTED || status != BluetoothGatt.GATT_SUCCESS) {
                 val reason = "Potch GATT disconnected: status=$status, state=$newState, autoConnect=$isAutoConnectGatt"
-                dataLogger.logConnectionEvent("disconnected", "$reason, ${linkDiagnostics()}")
+                logGattEvent("disconnected", "$reason, ${linkDiagnostics()}")
+                val previous = _state.value
+                sessionEvents.linkChanged(previous.isConnected, previous.copy(isConnected = false, lastError = reason), lastRssiSample?.dbm)
                 val registrationFailed = isAutoConnectGatt && !_state.value.isConnected &&
                     status == BluetoothGatt.GATT_FAILURE
                 // Android keeps an autoConnect client registered across ordinary link loss.
@@ -563,6 +578,7 @@ class PotchBleManager(
             when (newState) {
                 BluetoothProfile.STATE_CONNECTED -> {
                     if (notificationSetup != null) return@onActiveGatt
+                    val wasConnected = _state.value.isConnected
                     autoConnectWaitStartedAt = null
                     lastCompanionRegistrationAt = null
                     // 새 GATT 연결(최초 연결/재연결)마다 분석 session을 완전히 초기화한다.
@@ -581,7 +597,7 @@ class PotchBleManager(
 
                     // A reconnect can open a new debug log after a prior link session was saved.
                     dataLogger.startBleLogging()
-                    dataLogger.logConnectionEvent(
+                    logGattEvent(
                         "connected",
                         "Connected to ${name ?: TARGET_NAME}, autoConnect=$isAutoConnectGatt, status=$status"
                     )
@@ -612,6 +628,7 @@ class PotchBleManager(
                         )
                     }
 
+                    sessionEvents.linkChanged(wasConnected, _state.value, null)
                     beginGattSetup(gatt)
                 }
 
@@ -771,7 +788,8 @@ class PotchBleManager(
 
             val msg = "Subscribed to characteristic: $CHAR_UUID"
             Log.i(TAG, msg)
-            dataLogger.logConnectionEvent("notify_subscribed", "$msg, autoConnect=$isAutoConnectGatt")
+            notificationLog = gattLog?.let { NotificationLog(it, SystemClock.elapsedRealtime()) }
+            logGattEvent("notify_subscribed", "$msg, autoConnect=$isAutoConnectGatt")
             _state.update {
                 it.copy(
                     isNotificationReady = true,
@@ -800,7 +818,7 @@ class PotchBleManager(
             if (gatt === this@PotchBleManager.gatt && _state.value.isNotificationReady && characteristic.uuid == CHAR_UUID) {
                 // 수신된 raw byte 데이터
                 val value = characteristic.value ?: return
-                if (value.isNotEmpty()) lastNotificationElapsedMillis = SystemClock.elapsedRealtime()
+                recordNotification(gatt, value)
 
                 // 실제 파싱은 PotchDataProcessor에게 맡긴다.
                 dataProcessor.processIncomingData(value)
@@ -819,7 +837,7 @@ class PotchBleManager(
         ) {
             // 우리가 구독한 Potch characteristic에서 온 데이터인지 확인
             if (gatt === this@PotchBleManager.gatt && _state.value.isNotificationReady && characteristic.uuid == CHAR_UUID) {
-                if (value.isNotEmpty()) lastNotificationElapsedMillis = SystemClock.elapsedRealtime()
+                recordNotification(gatt, value)
 
                 // 수신된 raw byte 데이터를 파서로 전달
                 dataProcessor.processIncomingData(value)
@@ -855,7 +873,7 @@ class PotchBleManager(
             } else {
                 "Potch command write failed: status=$status"
             }
-            dataLogger.logConnectionEvent(
+            logGattEvent(
                 event = if (success) {
                     "command_write_success"
                 } else {
@@ -1026,7 +1044,7 @@ class PotchBleManager(
     }
 
     @SuppressLint("MissingPermission")
-    fun selectDiscoveredDevice(address: String): Boolean {
+    fun selectDiscoveredDevice(address: String, flow: String? = null): Boolean {
         isWaitingForCompanionApproval = false
         gatt?.let { return it.device.address == address }
         if (!isSelectionScan) return false
@@ -1046,12 +1064,17 @@ class PotchBleManager(
         targetDevice = device
         isSelectionScan = false
         stopScan()
-        connect(device)
+        connect(device, flow = flow)
         return true
     }
 
     @SuppressLint("MissingPermission")
-    fun connectToAddress(address: String, registeredName: String? = null, autoConnect: Boolean = false): Boolean {
+    fun connectToAddress(
+        address: String,
+        registeredName: String? = null,
+        autoConnect: Boolean = false,
+        flow: String? = null
+    ): Boolean {
         if (hasConnectionAttempt) return true
         val adapter = bluetoothAdapter
         if (adapter == null) {
@@ -1084,7 +1107,7 @@ class PotchBleManager(
         stopScan()
         targetDevice = device
         registeredTargetAddress = device.address
-        connect(device, autoConnect)
+        connect(device, autoConnect, flow)
         return true
     }
 
@@ -1163,7 +1186,7 @@ class PotchBleManager(
      * 실제 device 객체를 이용한 연결은 내부에서만 처리하기 위함.
      */
     @SuppressLint("MissingPermission")
-    private fun connect(device: BluetoothDevice, autoConnect: Boolean = false) {
+    private fun connect(device: BluetoothDevice, autoConnect: Boolean = false, flow: String? = null) {
         if (gatt != null) return
         // 연결에도 BLUETOOTH_CONNECT 권한이 필요하다.
         if (!hasBlePermissions()) {
@@ -1188,10 +1211,8 @@ class PotchBleManager(
             )
         }
 
-        dataLogger.logConnectionEvent(
-            event = if (autoConnect) "auto_connect_registered" else "connecting",
-            message = msg
-        )
+        gattLog = GattLog(flow ?: newPotchConnectionId())
+        logGattEvent("gatt_connect_requested", "autoConnect=$autoConnect device=$deviceName")
 
         // Android M 이상에서는 TRANSPORT_LE를 명시해 BLE 연결임을 알려준다.
         isAutoConnectGatt = autoConnect
@@ -1205,56 +1226,74 @@ class PotchBleManager(
                 device.connectGatt(appContext, autoConnect, gattCallback)
             }
         } catch (error: SecurityException) {
-            dataLogger.logConnectionEvent("gatt_connect_denied", error.message.orEmpty())
+            logGattEvent("gatt_connect_denied", error.message.orEmpty())
             null
         }
         if (connection == null) {
+            logGattEvent("gatt_connect_failed", "reason=no_gatt_client")
             finishBleLogging("Android에서 팟치 연결을 시작하지 못했습니다.")
             return
         }
         gatt = connection
+        logGattEvent(if (autoConnect) "auto_connect_registered" else "connecting", msg)
         if (!autoConnect) scheduleConnectionTimeout(connection)
     }
 
     @SuppressLint("MissingPermission")
-    internal fun retryRegisteredGattAfterPresence(address: String): Boolean {
-        val since = reconnectWaitStartedAt ?: return false
+    internal fun retryRegisteredGattAfterPresence(address: String, flow: String): Boolean {
+        fun skipped(reason: String): Boolean {
+            connectionLog.connectionEvent("companion_gatt_skipped", reason, flow, gattLog?.id)
+            return false
+        }
+        val since = reconnectWaitStartedAt ?: return skipped("reason=not_waiting_for_auto_connect")
         val now = SystemClock.elapsedRealtime()
         val lastAttempt = lastCompanionRegistrationAt ?: since
-        if (now - lastAttempt < COMPANION_RECONNECT_WAIT_MS || manualDisconnect ||
-            !mayReconnect() || unpairRequest != null || !hasBlePermissions() ||
-            bluetoothAdapter?.isEnabled != true
-        ) return false
+        if (now - lastAttempt < COMPANION_RECONNECT_WAIT_MS) {
+            return skipped("reason=wait_or_cooldown waitMs=${now - since} remainingMs=${COMPANION_RECONNECT_WAIT_MS - (now - lastAttempt)}")
+        }
+        if (manualDisconnect || !mayReconnect() || unpairRequest != null) return skipped("reason=recovery_not_allowed")
+        if (!hasBlePermissions() || bluetoothAdapter?.isEnabled != true) return skipped("reason=bluetooth_unavailable")
         val device = targetDevice?.takeIf {
             it.address.equals(address, true) && it.address.equals(registeredTargetAddress, true)
-        } ?: return false
+        } ?: return skipped("reason=device_mismatch")
 
         lastCompanionRegistrationAt = now
-        dataLogger.logConnectionEvent("companion_gatt_reregistered", "waitMs=${now - since}")
+        connectionLog.connectionEvent("companion_gatt_reregistered", "waitMs=${now - since}", flow, gattLog?.id)
         closeGatt()
-        connect(device, autoConnect = true)
+        connect(device, autoConnect = true, flow = flow)
         return true
     }
 
     @SuppressLint("MissingPermission")
-    internal suspend fun confirmRegisteredAdvertisement(address: String): Boolean {
-        if (!hasBlePermissions() || !address.equals(registeredTargetAddress, true)) return false
-        val scanner = scanner ?: return false
+    internal suspend fun confirmRegisteredAdvertisement(address: String, flow: String): Boolean {
+        val scannedGatt = gattLog?.id
+        fun trace(result: String) = connectionLog.connectionEvent(
+            "companion_recovery_scan", "result=$result", flow, scannedGatt
+        )
+        if (!hasBlePermissions() || !address.equals(registeredTargetAddress, true)) {
+            trace("blocked")
+            return false
+        }
+        val scanner = scanner
+        if (scanner == null) {
+            trace("scanner_unavailable")
+            return false
+        }
         var callback: ScanCallback? = null
         return try {
-            withTimeoutOrNull(RECOVERY_SCAN_TIMEOUT_MS) {
+            val result = withTimeoutOrNull(RECOVERY_SCAN_TIMEOUT_MS) {
                 suspendCancellableCoroutine { result ->
                     val listener = object : ScanCallback() {
                         override fun onScanResult(callbackType: Int, scanResult: ScanResult) {
                             gattControlHandler.post {
                                 if (result.isActive && scanResult.device.address.equals(address, true)) {
-                                    result.resume(true)
+                                    result.resume("detected")
                                 }
                             }
                         }
 
                         override fun onScanFailed(errorCode: Int) {
-                            gattControlHandler.post { if (result.isActive) result.resume(false) }
+                            gattControlHandler.post { if (result.isActive) result.resume("scan_error code=$errorCode") }
                         }
                     }
                     callback = listener
@@ -1264,14 +1303,37 @@ class PotchBleManager(
                         listener
                     )
                 }
-            } ?: false
+            } ?: "timeout"
+            trace(result)
+            result == "detected"
         } catch (cancelled: CancellationException) {
+            trace("cancelled")
             throw cancelled
         } catch (error: RuntimeException) {
-            dataLogger.logConnectionEvent("companion_scan_failed", error.message.orEmpty())
+            trace("failed error=${error.javaClass.simpleName}")
             false
         } finally {
             callback?.let { runCatching { scanner.stopScan(it) } }
+        }
+    }
+
+    private fun recordNotification(connection: BluetoothGatt, value: ByteArray) {
+        if (value.isEmpty()) return
+        val now = SystemClock.elapsedRealtime()
+        lastNotificationElapsedMillis = now
+        val trace = notificationLog ?: return
+        val first = !trace.first.get() && trace.first.compareAndSet(false, true)
+        val firstActive = !trace.firstActive.get() && PotchV640Packet.isActivePacket(value) &&
+            trace.firstActive.compareAndSet(false, true)
+        if (first || firstActive) {
+            val type = value.getOrNull(1)?.let { (it.toInt() and 0xff).toString(16) } ?: "-"
+            val detail = "bytes=${value.size} type=$type afterSubscribeMs=${now - trace.subscribedAt}"
+            gattControlHandler.post {
+                if (gatt === connection && notificationLog === trace) {
+                    if (first) logGattEvent("first_notification", detail, trace.gatt)
+                    if (firstActive) logGattEvent("first_active_notification", detail, trace.gatt)
+                }
+            }
         }
     }
 
@@ -1361,7 +1423,7 @@ class PotchBleManager(
             (!command.preferResponse && state.supportsWriteWithoutResponse)
         if (writeCommand(byteArrayOf(command.opcode), withoutResponse)) {
             pendingV640Command = command
-            dataLogger.logConnectionEvent("sensor_mode_requested", "${state.v640SensorMode} -> ${command.resultingMode} (${command.name})")
+            logGattEvent("sensor_mode_requested", "${state.v640SensorMode} -> ${command.resultingMode} (${command.name})")
         } else {
             scheduleV640ModeRetry()
         }
@@ -1639,12 +1701,12 @@ class PotchBleManager(
             @Suppress("DEPRECATION")
             connection.writeDescriptor(descriptor)
         }
-        dataLogger.logConnectionEvent("notify_requested", "CCCD accepted=$accepted, bond=${bondStateLabel(connection.device.bondState)}")
+        logGattEvent("notify_requested", "CCCD accepted=$accepted, bond=${bondStateLabel(connection.device.bondState)}")
         if (!accepted) retryNotification(connection, "Android가 CCCD 쓰기 요청을 거절했습니다.")
     }
 
     private fun retryNotification(connection: BluetoothGatt, reason: String) {
-        dataLogger.logConnectionEvent("notify_subscribe_failed", reason)
+        logGattEvent("notify_subscribe_failed", reason)
         val setup = notificationSetup ?: return
         if (!setup.queueRetry()) {
             failGattSetup(connection, reason)
@@ -1678,7 +1740,7 @@ class PotchBleManager(
     @SuppressLint("MissingPermission")
     private fun failGattSetup(connection: BluetoothGatt, reason: String, retry: Boolean = true) {
         if (gatt !== connection || manualDisconnect) return
-        dataLogger.logConnectionEvent("gatt_setup_failed", reason)
+        logGattEvent("gatt_setup_failed", reason)
         gattSetupFailures++
         runCatching { connection.disconnect() }
         recoverConnection(reason, retry = retry && gattSetupFailures < MAX_GATT_SETUP_ATTEMPTS)
@@ -1700,6 +1762,7 @@ class PotchBleManager(
             // close 중 예외가 나도 앱이 죽지 않게 무시
         } finally {
             gatt = null
+            gattLog = null
             isAutoConnectGatt = false
             clearGattSetup()
         }
@@ -1709,6 +1772,7 @@ class PotchBleManager(
         clearConnectedRssi()
         lastRssiSample = null
         lastNotificationElapsedMillis = null
+        notificationLog = null
         notifyCharacteristic = null
         notificationSetup = null
         commandWriteInFlight = false
@@ -1816,7 +1880,7 @@ class PotchBleManager(
             keepAutoConnect -> "wait_registered_gatt"
             else -> "register_new_gatt"
         }
-        dataLogger.logConnectionEvent("reconnect_decision", "decision=$decision retry=$retry reason=$reason")
+        logGattEvent("reconnect_decision", "decision=$decision retry=$retry reason=$reason")
         if (keepAutoConnect && canAutoConnect) {
             if (autoConnectWaitStartedAt == null) autoConnectWaitStartedAt = SystemClock.elapsedRealtime()
             _state.update {
@@ -1832,9 +1896,10 @@ class PotchBleManager(
             clearGattSetup()
             dataProcessor.reset()
         } else if (canAutoConnect) {
+            val flow = gattLog?.flow
             closeGatt()
             dataProcessor.reset()
-            connect(device, autoConnect = true)
+            connect(device, autoConnect = true, flow = flow)
         } else {
             dataProcessor.reset()
             finishBleLogging(reason)
@@ -1918,7 +1983,7 @@ class PotchBleManager(
         reconnectHandler.postDelayed({
             if (!manualDisconnect && gatt === pendingGatt && !_state.value.isConnected) {
                 val reason = "Direct GATT connection timed out after ${DIRECT_CONNECTION_TIMEOUT_MS}ms"
-                dataLogger.logConnectionEvent("connect_timeout", reason)
+                logGattEvent("connect_timeout", reason)
                 recoverConnection(reason)
             }
         }, DIRECT_CONNECTION_TIMEOUT_MS)

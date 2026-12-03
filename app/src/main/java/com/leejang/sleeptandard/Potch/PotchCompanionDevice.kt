@@ -41,9 +41,11 @@ internal object PotchCompanionDevice {
     fun associate(
         context: Context,
         address: String,
+        flow: String,
         onConfirmation: (IntentSender) -> Unit,
         onComplete: (Boolean) -> Unit
     ) {
+        val debug = PotchDebugLog(context)
         val manager = manager(context) ?: return onComplete(false)
         if (isAssociated(context, address)) return onComplete(true)
         val started = query(false) {
@@ -53,12 +55,16 @@ internal object PotchCompanionDevice {
             val request = AssociationRequest.Builder().addDeviceFilter(filter).setSingleDevice(true).build()
             val callback = object : CompanionDeviceManager.Callback() {
                 override fun onDeviceFound(chooserLauncher: IntentSender) = onConfirmation(chooserLauncher)
-                override fun onFailure(error: CharSequence?) = onComplete(false)
+                override fun onFailure(error: CharSequence?) {
+                    debug.connectionEvent("companion_association_failed", "error=${error ?: "-"}", flow)
+                    onComplete(false)
+                }
 
                 @RequiresApi(33)
                 override fun onAssociationCreated(associationInfo: AssociationInfo) {
                     val associatedAddress = associationInfo.deviceMacAddress?.toString()
                     val matches = address.equals(associatedAddress, true)
+                    debug.connectionEvent("companion_association_result", "matched=$matches", flow)
                     if (!matches) query(Unit) { manager.disassociate(associationInfo.id) }
                     if (matches && address.equals(PotchSleepRecovery.registeredAddress(context), true)) {
                         PotchSleepRecovery.syncObservation(context)
@@ -69,29 +75,34 @@ internal object PotchCompanionDevice {
             manager.associate(request, callback, Handler(Looper.getMainLooper()))
             true
         }
-        if (!started) onComplete(false)
+        if (!started) {
+            debug.connectionEvent("companion_association_failed", "reason=request_failed", flow)
+            onComplete(false)
+        }
     }
 
     @Synchronized
-    fun observe(context: Context, address: String?) {
+    fun observe(context: Context, address: String?, session: AlarmLogSession? = null) {
         val manager = manager(context) ?: return
         val prefs = preferences(context)
         val saved = prefs.getString(OBSERVED_ADDRESS, null)
         if (saved != null && saved != address) stopObserving(context, manager, saved)
         if (address == null || observingInProcess == address) return
-        query(Unit) {
-            if (!isAssociated(manager, address)) return@query
+        val debug = PotchDebugLog(context)
+        val result = query("failed") {
+            if (!isAssociated(manager, address)) return@query "not_associated"
             // Keep the address so a cold cancel can stop an observation registered by the old process.
             prefs.edit(commit = true) { putString(OBSERVED_ADDRESS, address) }
             if (Build.VERSION.SDK_INT >= 36) {
-                val id = associationId(manager, address) ?: return@query
+                val id = associationId(manager, address) ?: return@query "not_associated"
                 manager.startObservingDevicePresence(presenceRequest(id))
             } else {
                 manager.startObservingDevicePresence(address)
             }
             observingInProcess = address
-            PotchDebugLog(context).log(TAG, "event=companion_observation_started")
+            "started"
         }
+        debug.connectionEvent("companion_observation", "result=$result sdk=${Build.VERSION.SDK_INT}", session = session)
     }
 
     @Synchronized
@@ -100,14 +111,16 @@ internal object PotchCompanionDevice {
         if (preferences(context).getString(OBSERVED_ADDRESS, null) == address) {
             stopObserving(context, manager, address)
         }
-        query(Unit) {
+        val result = query("failed") {
             if (Build.VERSION.SDK_INT >= 33) {
                 manager.myAssociations.filter { it.deviceMacAddress?.toString().equals(address, true) }
                     .forEach { manager.disassociate(it.id) }
             } else if (isAssociated(manager, address)) {
                 manager.disassociate(address)
             }
+            "completed"
         }
+        PotchDebugLog(context).connectionEvent("companion_disassociate", "result=$result")
     }
 
     @RequiresApi(33)
@@ -116,17 +129,19 @@ internal object PotchCompanionDevice {
     }
 
     private fun stopObserving(context: Context, manager: CompanionDeviceManager, address: String) {
-        query(Unit) {
-            if (!isAssociated(manager, address)) return@query
+        val result = query("failed") {
+            if (!isAssociated(manager, address)) return@query "not_associated"
             if (Build.VERSION.SDK_INT >= 36) {
-                val id = associationId(manager, address) ?: return@query
+                val id = associationId(manager, address) ?: return@query "not_associated"
                 manager.stopObservingDevicePresence(presenceRequest(id))
             } else {
                 manager.stopObservingDevicePresence(address)
             }
+            "stopped"
         }
         preferences(context).edit(commit = true) { remove(OBSERVED_ADDRESS) }
         observingInProcess = null
+        PotchDebugLog(context).connectionEvent("companion_observation", "result=$result action=stop")
     }
 
     private fun isAssociated(manager: CompanionDeviceManager, address: String): Boolean =
@@ -155,8 +170,17 @@ internal object PotchCompanionDevice {
 @RequiresApi(31)
 @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
 class PotchCompanionDeviceService : CompanionDeviceService() {
+    override fun onCreate() {
+        super.onCreate()
+        PotchDebugLog(this).connectionEvent("companion_service_created")
+    }
+
     override fun onDeviceAppeared(address: String) {
         if (Build.VERSION.SDK_INT < 33) detected(address)
+    }
+
+    override fun onDeviceDisappeared(address: String) {
+        if (Build.VERSION.SDK_INT < 33) disappeared(address)
     }
 
     @RequiresApi(33)
@@ -164,13 +188,28 @@ class PotchCompanionDeviceService : CompanionDeviceService() {
         if (Build.VERSION.SDK_INT < 36) associationInfo.deviceMacAddress?.toString()?.let(::detected)
     }
 
+    @RequiresApi(33)
+    override fun onDeviceDisappeared(associationInfo: AssociationInfo) {
+        if (Build.VERSION.SDK_INT < 36) associationInfo.deviceMacAddress?.toString()?.let(::disappeared)
+    }
+
     @RequiresApi(36)
     override fun onDevicePresenceEvent(event: DevicePresenceEvent) {
         if (event.event == DevicePresenceEvent.EVENT_BLE_APPEARED) {
-            PotchCompanionDevice.addressForAssociation(this, event.associationId)?.let(::detected)
+            val address = PotchCompanionDevice.addressForAssociation(this, event.associationId)
+            if (address != null) detected(address)
+            else PotchDebugLog(this).connectionEvent("companion_presence_ignored", "reason=association_address_missing")
+        } else if (event.event == DevicePresenceEvent.EVENT_BLE_DISAPPEARED) {
+            PotchCompanionDevice.addressForAssociation(this, event.associationId)?.let(::disappeared)
         }
     }
 
     private fun detected(address: String) =
         PotchBleForegroundService.requestCompanionRecovery(this, address)
+
+    private fun disappeared(address: String) {
+        if (address.equals(PotchSleepRecovery.registeredAddress(this), true)) {
+            PotchDebugLog(this).connectionEvent("companion_presence", "state=disappeared")
+        }
+    }
 }

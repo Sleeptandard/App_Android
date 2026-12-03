@@ -13,6 +13,7 @@ internal sealed class PotchAlarmCsvFormat(
     private val preferenceKeyPrefix: String,
     vararg columns: String
 ) {
+    val columns = columns.toList()
     val header = columns.joinToString(",", prefix = "timestamp,", postfix = "\n")
     private val headerBytes = header.toByteArray(Charsets.UTF_8)
 

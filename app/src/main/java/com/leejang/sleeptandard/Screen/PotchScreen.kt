@@ -1,6 +1,7 @@
 package com.leejang.sleeptandard.Screen
 
 import android.Manifest
+import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
@@ -25,7 +26,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.lazy.LazyColumn
@@ -63,6 +63,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.innerShadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.shadow.Shadow
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.DpOffset
@@ -109,6 +110,7 @@ fun PotchScreen(
     var displayedDevices by remember { mutableStateOf(bleState.discoveredDevices) }
     var permissionDenied by remember { mutableStateOf(false) }
     var unpairAddress by rememberSaveable { mutableStateOf<String?>(null) }
+    var showLogFiles by rememberSaveable { mutableStateOf(false) }
     val isPotchConnected = bleState.isConnected || bleState.isNotificationReady
     val canShowWaveforms = bleState.isNotificationReady && bleState.v640SensorMode != null
     val canShowUnpair = bleState.isNotificationReady && bleState.v640SensorMode != null &&
@@ -139,8 +141,13 @@ fun PotchScreen(
     }
 
     val companionApprovalLauncher =
-        rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) {
-            potchViewModel.onCompanionApprovalResult()
+        rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
+            val outcome = when (result.resultCode) {
+                Activity.RESULT_OK -> "approved"
+                Activity.RESULT_CANCELED -> "cancelled"
+                else -> "code_${result.resultCode}"
+            }
+            potchViewModel.onCompanionApprovalResult(outcome)
         }
     LaunchedEffect(registration, showConnectionSheet, lifecycle) {
         val pending = registration ?: return@LaunchedEffect
@@ -150,7 +157,7 @@ fun PotchScreen(
                 is PotchRegistrationStage.ShowApproval -> {
                     if (potchViewModel.markApprovalLaunched(pending)) {
                         runCatching { companionApprovalLauncher.launch(IntentSenderRequest.Builder(stage.sender).build()) }
-                            .onFailure { potchViewModel.onCompanionApprovalResult() }
+                            .onFailure { potchViewModel.onCompanionApprovalResult("launch_failed") }
                     }
                 }
                 is PotchRegistrationStage.Connect -> {
@@ -256,45 +263,13 @@ fun PotchScreen(
 
             Spacer(Modifier.height(24.dp))
 
-            Box(
+            Row(
                 modifier = Modifier.fillMaxWidth(),
-                contentAlignment = Alignment.CenterEnd
+                horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(
-                    modifier = Modifier
-                        .width(160.dp)
-                        .height(48.dp)
-                        .neumorphicBackground(
-                            highlightColor = Color(0xFFB9C8DF).copy(alpha = 0.1f)
-                        )
-                        .innerShadow(
-                            shape = RoundedCornerShape(30.dp),
-                            shadow = Shadow(
-                                radius = 25.dp,
-                                spread = (-12).dp,
-                                color = Color(0xFF030E1E).copy(alpha = 0.8f),
-                                offset = DpOffset(x = 5.dp, y = 6.dp)
-                            )
-                        )
-                        .clickable { },
-                    horizontalArrangement = Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "업데이트 하러가기",
-                        style = MaterialTheme.typography.bodySmall.copy(
-                            fontSize = 14.sp,
-                            color = White
-                        )
-                    )
-                    Spacer(Modifier.width(10.dp))
-                    Icon(
-                        painter = painterResource(AppIcons.HomeArrowRight),
-                        contentDescription = null,
-                        modifier = Modifier.size(12.dp),
-                        tint = White
-                    )
-                }
+                PotchShortcutButton("로그파일 목록", Modifier.weight(1f)) { showLogFiles = true }
+                PotchShortcutButton("업데이트 하러가기", Modifier.weight(1f)) { }
             }
 
             Spacer(Modifier.height(54.dp))
@@ -408,6 +383,10 @@ fun PotchScreen(
         }
 
         Spacer(Modifier.height(20.dp))
+    }
+
+    if (showLogFiles) {
+        PotchLogFilesDialog(potchViewModel) { showLogFiles = false }
     }
 
     unpairAddress?.let { address ->
@@ -633,6 +612,38 @@ private fun PotchStatusCard(
                 )
             )
         }
+    }
+}
+
+@Composable
+private fun PotchShortcutButton(label: String, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    val shape = RoundedCornerShape(30.dp)
+    Row(
+        modifier = modifier
+            .heightIn(min = 48.dp)
+            .neumorphicBackground(highlightColor = Color(0xFFB9C8DF).copy(alpha = 0.1f))
+            .innerShadow(
+                shape = shape,
+                shadow = Shadow(
+                    radius = 25.dp,
+                    spread = (-12).dp,
+                    color = Color(0xFF030E1E).copy(alpha = 0.8f),
+                    offset = DpOffset(x = 5.dp, y = 6.dp)
+                )
+            )
+            .clip(shape)
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(label, style = MaterialTheme.typography.bodySmall, fontSize = 14.sp, color = White)
+        Icon(
+            painter = painterResource(AppIcons.HomeArrowRight),
+            contentDescription = null,
+            modifier = Modifier.size(12.dp),
+            tint = White
+        )
     }
 }
 

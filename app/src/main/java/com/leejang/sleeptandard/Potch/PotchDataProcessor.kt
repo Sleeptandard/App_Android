@@ -656,7 +656,16 @@ class PotchDataProcessor(
             breakContinuity("V640 sensor stream started")
         }
         v640Hardware = true
-        if (packet is PotchV640Packet.Optical) v640LastOptical = packet
+        if (packet is PotchV640Packet.Optical) {
+            val startedCharging = packet.isCharging && v640LastOptical?.isCharging != true
+            v640LastOptical = packet
+            if (startedCharging) {
+                val voltage = v640SensorData(emptyList(), 0L).batteryVoltage.takeIf { it.isFinite() }
+                    ?.let { String.format(java.util.Locale.ROOT, "%.3f", it) }.orEmpty()
+                dataLogger?.logSessionEvent("CHARGER_CONNECTED", "v_bat=$voltage")
+            }
+        }
+        val wasLeadOff = _state.value.latestV640Ecg?.leadOff == true
         if (!packet.active && v640StartMillis != null) {
             resetV640Stream()
             breakContinuity("V640 Active stream ended")
@@ -692,6 +701,10 @@ class PotchDataProcessor(
                         estimatedLostPacketCount = it.estimatedLostPacketCount + gap.missing
                     )
                 }
+                if (gap.missing >= 2) {
+                    val streamName = if (packet is PotchV640Packet.Electrical) "ecg" else "ppg"
+                    dataLogger?.logSessionEvent("PACKET_LOSS_BURST", "stream=$streamName;lost=${gap.missing};seq=${packet.sequence}")
+                }
             }
         } else {
             v640LiveWaveforms.append(packet, elapsedRealtime())
@@ -715,6 +728,10 @@ class PotchDataProcessor(
                 expectedFragCounter = (packet.sequence + 1) and 0xFFFF,
                 lastLog = "Valid V640 packet seq=${packet.sequence}"
             )
+        }
+        if (packet is PotchV640Packet.Electrical && packet.leadOff != wasLeadOff) {
+            val detail = "ra=${if (packet.raOff) 1 else 0};la=${if (packet.laOff) 1 else 0};rld=${if (packet.rldOff) 1 else 0}"
+            dataLogger?.logSessionEvent(if (packet.leadOff) "LEAD_OFF_START" else "LEAD_OFF_END", detail, packet.leadOff)
         }
     }
 
@@ -800,7 +817,6 @@ class PotchDataProcessor(
         )
         val displayBpm = frame.hr10s.takeIf { it.isFinite() }?.roundToInt()
         val now = System.currentTimeMillis()
-        dataLogger?.logV640DpFrame(now, frame, chunk.imu.size)
         val counters = _state.value
         val diagnostics = HeartRateDiagnostics(
             processingState = diagnosticState,
@@ -847,7 +863,7 @@ class PotchDataProcessor(
                 intervals = if (ecgAvailable) respiration.intervals.filter { it.continuity == respiration.continuity } else emptyList()
             )
         )
-        dataLogger?.logPreAicScores(now, arousal)
+        dataLogger?.logDpAndScores(now, arousal, frame, chunk.imu.size)
         val stability = stabilityCalculator?.processFrame(
             baselineSource,
             StabilityFrameInput(
@@ -1125,7 +1141,7 @@ class PotchDataProcessor(
                 heartRateStatus = status,
                 analysisSegmentId = analysisSegmentId
             )
-        dataLogger?.logPreAicScores(now, arousalState)
+        dataLogger?.logDpAndScores(now, arousalState)
         val stabilityState = stabilityCalculator?.processFrame(
             baselineSource,
             StabilityFrameInput(

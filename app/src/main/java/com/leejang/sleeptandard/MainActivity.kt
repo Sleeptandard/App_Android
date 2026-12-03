@@ -11,6 +11,7 @@ import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import android.view.animation.AccelerateDecelerateInterpolator
 
 import com.leejang.sleeptandard.ClassFile.AlarmScheduler
+import com.leejang.sleeptandard.ClassFile.PotchPostAlarmStopReceiver
 import com.leejang.sleeptandard.Component.AppNav
 import com.leejang.sleeptandard.Component.Screen
 import com.leejang.sleeptandard.ui.theme.Sleeptandard_MVP_DemoTheme
@@ -18,6 +19,8 @@ import com.leejang.sleeptandard.Permission.checkFullScreenIntentPermission
 import com.leejang.sleeptandard.Permission.checkNotificationPermission
 import com.leejang.sleeptandard.Permission.checkSetExactAlarms
 import com.leejang.sleeptandard.Potch.PotchDebugLog
+import com.leejang.sleeptandard.Potch.PotchLogExporter
+import com.leejang.sleeptandard.Potch.PotchSessionEvents
 import com.leejang.sleeptandard.Prefs.AlarmPreferences
 import com.leejang.sleeptandard.backend.SupabaseClientProvider
 import io.github.jan.supabase.auth.auth
@@ -39,6 +42,7 @@ import com.leejang.sleeptandard.Prefs.UserInfoPreferences
 class MainActivity : ComponentActivity() {
 
     private var openScreenFromNotification by mutableStateOf<String?>(null)
+    private var reviewSessionId by mutableStateOf<String?>(null)
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
@@ -52,6 +56,7 @@ class MainActivity : ComponentActivity() {
         )
 
         setIntent(intent)
+        reviewSessionId = intent.getStringExtra(PotchPostAlarmStopReceiver.EXTRA_LOG_SESSION_ID)
 
         if (redirectToAlarmRingIfNeeded()) {
             openScreenFromNotification = null
@@ -71,8 +76,13 @@ class MainActivity : ComponentActivity() {
         val splash = installSplashScreen()
 
         super.onCreate(savedInstanceState)
+        PotchSessionEvents(this).apply {
+            observeActivityLifecycle(application)
+            monitor()
+        }
         lifecycleScope.launch(Dispatchers.IO) {
             PotchDebugLog(applicationContext).recoverPreviousExit()
+            PotchLogExporter.retryPending(applicationContext)
         }
 
         Log.i(
@@ -84,6 +94,7 @@ class MainActivity : ComponentActivity() {
         )
 
         openScreenFromNotification = requestedScreen(intent)
+        reviewSessionId = intent.getStringExtra(PotchPostAlarmStopReceiver.EXTRA_LOG_SESSION_ID)
 
         // 권한 설정 여부 확인. 안되어 있으면 설정 창으로
         val scheduler = AlarmScheduler(applicationContext)
@@ -174,6 +185,7 @@ class MainActivity : ComponentActivity() {
                     userInfo = loadedUser,
                     isPasswordReset = isResetPassword,
                     openScreen = openScreenFromNotification,
+                    reviewSessionId = reviewSessionId,
                     onOpenScreenConsumed = {
                         openScreenFromNotification = null
                     }
@@ -262,9 +274,13 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun requestedScreen(intent: Intent): String? =
-        intent.getStringExtra("open_screen")
-            ?: intent.getStringExtra("startDestination")
+    private fun requestedScreen(intent: Intent): String? {
+        val requested = intent.getStringExtra("open_screen") ?: intent.getStringExtra("startDestination")
+        if (intent.action == ACTION_OPEN_POTCH_NOTIFICATION || requested == Screen.Experiment.route) {
+            return if (AlarmPreferences(this).isAlarmSet()) Screen.SettedAlarm.route else Screen.Home.route
+        }
+        return requested
+    }
 
     /**
      * Potch 알림 등 다른 진입점을 눌러도 알람이 울리는 동안은
@@ -285,6 +301,7 @@ class MainActivity : ComponentActivity() {
     }
 
     companion object {
+        internal const val ACTION_OPEN_POTCH_NOTIFICATION = "com.leejang.sleeptandard.action.OPEN_POTCH_NOTIFICATION"
         private const val WTF_TAG = "WTF"
     }
 

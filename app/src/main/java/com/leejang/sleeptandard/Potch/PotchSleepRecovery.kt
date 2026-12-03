@@ -47,7 +47,8 @@ internal object PotchSleepRecovery {
         val session = currentSession(context)
         PotchCompanionDevice.observe(
             context,
-            address.takeIf { session != null && allowsAutomaticRecovery(context, session) }
+            address.takeIf { session != null && allowsAutomaticRecovery(context, session) },
+            session
         )
     }
 

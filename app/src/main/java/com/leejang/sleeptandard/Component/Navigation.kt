@@ -76,6 +76,7 @@ import com.leejang.sleeptandard.Screen.PotchScreen
 import com.leejang.sleeptandard.Screen.QnAScreen
 import com.leejang.sleeptandard.Screen.QnADetailScreen
 import com.leejang.sleeptandard.Screen.ReviewAlarmScreen
+import com.leejang.sleeptandard.Potch.PotchSessionEvents
 import com.leejang.sleeptandard.Screen.SendingDataScreen
 import com.leejang.sleeptandard.Screen.SettedAlarmScreen
 import com.leejang.sleeptandard.Screen.SettingsScreen
@@ -120,18 +121,30 @@ fun AppNav(
     userInfo: User? = null,
     isPasswordReset: Boolean = false,
     openScreen: String? = null,
+    reviewSessionId: String? = null,
     onOpenScreenConsumed: () -> Unit = {}
 ){
     /*** 기존에 있던 코드 ***/
     val rememberNavController = rememberNavController()
     val alarmViewModel: AlarmViewModel = viewModel()
     val authViewModel: AuthViewModel = viewModel()
+    val context = LocalContext.current
+    val alarmPrefs = remember(context) { AlarmPreferences(context) }
 
     LaunchedEffect(openScreen) {
         when (openScreen) {
-            "experiment" -> {
+            Screen.Experiment.route -> {
                 rememberNavController.navigate(Screen.Experiment.route) {
                     launchSingleTop = true
+                }
+            }
+            Screen.SettedAlarm.route -> {
+                alarmViewModel.copyAlarm(alarmPrefs.loadAlarm())
+                if (rememberNavController.currentDestination?.route != Screen.SettedAlarm.route) {
+                    rememberNavController.navigate(Screen.SettedAlarm.route) {
+                        popUpTo(rememberNavController.graph.id) { inclusive = false }
+                        launchSingleTop = true
+                    }
                 }
             }
             Screen.ReviewAlarm.route -> {
@@ -167,9 +180,6 @@ fun AppNav(
         }
     }
 
-    // AlarmPreference를 위한 컨텍스트
-    val context = LocalContext.current
-    val alarmPrefs = AlarmPreferences(context)
     val isAlarmSetted = alarmPrefs.isAlarmSet()
     val userPrefs = remember(context) { UserInfoPreferences(context) }  // 알람 SharedPreference 가져오기
 
@@ -269,8 +279,10 @@ fun AppNav(
         }
 
         composable(Screen.ReviewAlarm.route){
+            val events = remember(context) { PotchSessionEvents(context) }
             ReviewAlarmScreen(
-                onSubmit = {
+                onSubmit = { freshness ->
+                    reviewSessionId?.let { events.feedback(it, freshness) }
                     Log.i("WTF", "ReviewAlarmScreen 리뷰 완료: HomeScreen으로 이동")
                     rememberNavController.navigate(Screen.Home.route){
                         popUpTo(rememberNavController.graph.id) { inclusive = false }

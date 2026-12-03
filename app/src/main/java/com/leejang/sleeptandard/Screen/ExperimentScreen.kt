@@ -85,6 +85,7 @@ fun ExperimentScreen(
     val processorState by viewModel.processorState.collectAsState()
     val internalLogFiles by viewModel.internalLogFiles.collectAsState()
     val lastExportMessage by viewModel.lastExportMessage.collectAsState()
+    val logFilesBusy by viewModel.internalLogFilesBusy.collectAsState()
 
     val selectedLogNames = remember { mutableStateListOf<String>() }
     var connectionRequested by rememberSaveable { mutableStateOf(false) }
@@ -364,6 +365,7 @@ fun ExperimentScreen(
             files = internalLogFiles,
             selectedNames = selectedLogNames,
             message = lastExportMessage,
+            busy = logFilesBusy,
             onRefresh = viewModel::refreshInternalLogFiles,
             onExport = { viewModel.exportSelectedInternalLogFiles(selectedLogNames.toList()) },
             onDelete = {
@@ -968,6 +970,7 @@ private fun LogFileSection(
     files: List<InternalPotchLogFile>,
     selectedNames: MutableList<String>,
     message: String?,
+    busy: Boolean,
     onRefresh: () -> Unit,
     onExport: () -> Unit,
     onDelete: () -> Unit
@@ -981,13 +984,14 @@ private fun LogFileSection(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable {
+                        .clickable(enabled = !busy) {
                             if (selected) selectedNames.remove(file.name) else selectedNames.add(file.name)
                         },
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Checkbox(
                         checked = selected,
+                        enabled = !busy,
                         onCheckedChange = {
                             if (it) selectedNames.add(file.name) else selectedNames.remove(file.name)
                         }
@@ -1008,9 +1012,10 @@ private fun LogFileSection(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            ActionButton("새로고침", onRefresh, Modifier.weight(1f))
-            ActionButton("선택 내보내기", onExport, Modifier.weight(1f), files.isNotEmpty())
-            ActionButton("선택 삭제", onDelete, Modifier.weight(1f), files.isNotEmpty())
+            val canAct = !busy && files.any { it.name in selectedNames }
+            ActionButton("새로고침", onRefresh, Modifier.weight(1f), !busy)
+            ActionButton("선택 내보내기", onExport, Modifier.weight(1f), canAct)
+            ActionButton("선택 삭제", onDelete, Modifier.weight(1f), canAct)
         }
     }
 }

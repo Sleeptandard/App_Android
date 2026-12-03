@@ -58,6 +58,7 @@ class PotchDataLogger(context: Context, private val closedFileExporter: ((File) 
     private val rawSessions = mutableMapOf<String, RawSession>()
     private val preferences = appContext.getSharedPreferences("potch_log_files", Context.MODE_PRIVATE)
     private val debugLog = PotchDebugLog(appContext)
+    private val sessionEvents = PotchSessionEvents(appContext)
     private var workingStabilityEpisodeFile: File? = null
     private var stabilityLogSession: AlarmLogSession? = null
     private val stabilityRows = linkedMapOf<String, String>()
@@ -85,10 +86,8 @@ class PotchDataLogger(context: Context, private val closedFileExporter: ((File) 
 
     private fun logDirectory() = File(appContext.filesDir, INTERNAL_LOG_DIR_NAME).apply { mkdirs() }
 
-    private fun alarmFile(session: AlarmLogSession, prefix: String, extension: String): File {
-        val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.getDefault()).format(Date(session.startedAtMillis))
-        return File(logDirectory(), "${prefix}_${timestamp}_${session.id}.$extension")
-    }
+    private fun alarmFile(session: AlarmLogSession, prefix: String, extension: String): File =
+        File(logDirectory(), alarmFileName(session, prefix, extension))
 
     private fun openStability(session: AlarmLogSession) {
         stabilityLogSession = session
@@ -262,6 +261,9 @@ class PotchDataLogger(context: Context, private val closedFileExporter: ((File) 
     @Synchronized
     fun logDebug(tag: String, message: String, level: String = "D") = debugLog.log(tag, message, level)
 
+    internal fun logSessionEvent(code: String, detail: String, leadOff: Boolean? = null) =
+        sessionEvents.currentEvent(code, detail, leadOff)
+
     /**
      * 수신한 142-byte BLE 패킷을 앱 수신 시각과 함께 고정 길이 binary record로 기록한다.
      *
@@ -300,29 +302,28 @@ class PotchDataLogger(context: Context, private val closedFileExporter: ((File) 
     }
 
     @Synchronized
-    internal fun logV640DpFrame(phoneTimeMillis: Long, frame: V640DpFrame, imuSampleCount: Int) {
-        if (rawSessions.isEmpty()) return
-        val row = PotchDpFeatureLog.encodeRow(phoneTimeMillis, frame, imuSampleCount)
-        writeAlarmCsvRow(phoneTimeMillis, PotchDpFeatureLog, row)
-    }
-
-    @Synchronized
-    internal fun logPreAicScores(phoneTimeMillis: Long, state: ArousalState) {
-        if (rawSessions.isEmpty()) return
-        val row = PotchPreAicScoreLog.encodeRow(phoneTimeMillis, state)
-        writeAlarmCsvRow(phoneTimeMillis, PotchPreAicScoreLog, row)
-    }
-
-    private fun writeAlarmCsvRow(phoneTimeMillis: Long, format: PotchAlarmCsvFormat, row: ByteArray) {
+    internal fun logDpAndScores(phoneTimeMillis: Long, state: ArousalState, frame: V640DpFrame? = null, imuSampleCount: Int = 0) {
         for (raw in rawSessions.values) {
             if (!raw.session.recordsRaw(phoneTimeMillis)) continue
-            runCatching {
-                val output = raw.csvOutputs.getOrPut(format) { openAlarmCsvFile(raw.session, format) }
-                output.stream.write(row)
-            }.onFailure { error ->
-                raw.csvOutputs.remove(format)?.let { runCatching { it.stream.close() } }
-                logDebug("PotchDataLogger", "${format.filePrefix} 기록 실패: ${error.message}", "E")
+            sessionEvents.measurements(raw.session.id, phoneTimeMillis, frame, state.finalWakeScore, imuSampleCount)
+            // An alarm already in progress at upgrade keeps its original CSVs until it finishes.
+            val hasLegacyCsv = legacyAlarmCsvFormats.any { preferences.contains(it.preferenceKey(raw.session.id)) }
+            if (hasLegacyCsv) {
+                if (frame != null) writeAlarmCsvRow(raw, PotchDpFeatureLog, PotchDpFeatureLog.encodeRow(phoneTimeMillis, frame, imuSampleCount))
+                writeAlarmCsvRow(raw, PotchPreAicScoreLog, PotchPreAicScoreLog.encodeRow(phoneTimeMillis, state))
+            } else {
+                writeAlarmCsvRow(raw, PotchDpScoreLog, PotchDpScoreLog.encodeRow(phoneTimeMillis, state, frame, imuSampleCount))
             }
+        }
+    }
+
+    private fun writeAlarmCsvRow(raw: RawSession, format: PotchAlarmCsvFormat, row: ByteArray) {
+        runCatching {
+            val output = raw.csvOutputs.getOrPut(format) { openAlarmCsvFile(raw.session, format) }
+            output.stream.write(row)
+        }.onFailure { error ->
+            raw.csvOutputs.remove(format)?.let { runCatching { it.stream.close() } }
+            logDebug("PotchDataLogger", "${format.filePrefix} 기록 실패: ${error.message}", "E")
         }
     }
 
@@ -362,6 +363,7 @@ class PotchDataLogger(context: Context, private val closedFileExporter: ((File) 
             if (!raw.session.recordsRaw(phoneTimeMillis)) continue
             runCatching {
                 // The first packet determines which format this alarm needs.
+                val firstWrite = format !in raw.outputs
                 val output = raw.outputs.getOrPut(format) {
                     val file = alarmFile(raw.session, format.prefix, "bin")
                     check(!PotchLogExporter.isClosed(appContext, file.name)) { "Raw log already closed: ${file.name}" }
@@ -369,6 +371,9 @@ class PotchDataLogger(context: Context, private val closedFileExporter: ((File) 
                     RawOutput(file, FileOutputStream(file, true))
                 }
                 output.stream.write(record)
+                if (firstWrite && sessionEvents.activeFilename(raw.session.id) != null) {
+                    sessionEvents.rawStarted(raw.session, output.file.name)
+                }
             }.onFailure { error ->
                 raw.outputs.remove(format)?.let { runCatching { it.stream.close() } }
                 logDebug("PotchDataLogger", "${format.name} raw packet 기록 실패: ${error.message}", "E")
@@ -606,7 +611,8 @@ class PotchDataLogger(context: Context, private val closedFileExporter: ((File) 
         SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.getDefault()).format(Date(millis))
 
     companion object {
-        private val alarmCsvFormats = listOf(PotchDpFeatureLog, PotchPreAicScoreLog)
+        private val legacyAlarmCsvFormats = listOf(PotchDpFeatureLog, PotchPreAicScoreLog)
+        private val alarmCsvFormats = legacyAlarmCsvFormats + PotchDpScoreLog
         internal const val INTERNAL_LOG_DIR_NAME = "PotchLogs"
         private const val DOWNLOAD_SUBDIRECTORY = "PotchLogs"
         private const val UTF8_BOM = "\uFEFF"
@@ -640,18 +646,63 @@ class PotchDataLogger(context: Context, private val closedFileExporter: ((File) 
             val selected = if (fileNames.isEmpty()) {
                 directory.listFiles()?.filter { it.isFile && isSupported(it) }.orEmpty()
             } else {
-                fileNames.distinct().mapNotNull { name ->
-                    val file = File(directory, name)
-                    val inside = runCatching { file.canonicalFile.parentFile == directory.canonicalFile }
-                        .getOrDefault(false)
-                    file.takeIf { inside && it.isFile && isSupported(it) }
-                }
+                selectedLogFiles(directory, fileNames)
             }
             return selected.mapNotNull { exportFileToDownloads(context.applicationContext, it) }
         }
 
-        private fun exportFileToDownloads(context: Context, source: File): String? {
+        internal data class LogDeletion(val deleted: Int, val recording: Int)
+
+        internal fun deleteSelectedInternalLogFiles(context: Context, fileNames: List<String>): LogDeletion {
+            val app = context.applicationContext
+            val directory = File(app.filesDir, INTERNAL_LOG_DIR_NAME)
+            val targets = selectedLogFiles(directory, fileNames)
+            if (targets.isEmpty()) return LogDeletion(0, 0)
+
+            val preferences = app.getSharedPreferences("potch_log_files", Context.MODE_PRIVATE)
+            val recordingNames = buildSet {
+                PotchDebugLog(app).path()?.let { add(File(it).name) }
+                val events = PotchSessionEvents(app)
+                for (session in AlarmLogSessionStore(app).load()) {
+                    if (session.phase == AlarmLogPhase.CLOSED) continue
+                    events.activeFilename(session.id)?.let { add(it) }
+                    RawFormat.entries.forEach { add(alarmFileName(session, it.prefix, "bin")) }
+                    alarmCsvFormats.forEach { format ->
+                        preferences.getString(format.preferenceKey(session.id), null)?.let { add(it) }
+                    }
+                    if (session.recordsStability) add(alarmFileName(session, "potch_stability_episode_log", "csv"))
+                }
+            }
+            val (recording, removable) = targets.partition { it.name in recordingNames }
+            return LogDeletion(removable.count { it.delete() }, recording.size)
+        }
+
+        private fun selectedLogFiles(directory: File, names: List<String>): List<File> =
+            names.distinct().mapNotNull { name ->
+                val file = File(directory, name)
+                val inside = runCatching { file.canonicalFile.parentFile == directory.canonicalFile }.getOrDefault(false)
+                file.takeIf { inside && it.isFile && isSupported(it) }
+            }
+
+        internal fun alarmFileName(session: AlarmLogSession, prefix: String, extension: String): String {
+            val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.getDefault()).format(Date(session.startedAtMillis))
+            return "${prefix}_${timestamp}_${session.id}.$extension"
+        }
+
+        internal fun exportFileToDownloads(context: Context, source: File, previousExport: String? = null): String? {
             return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val resolver = context.contentResolver
+                if (previousExport != null) {
+                    val previous = android.net.Uri.parse(previousExport)
+                    val exists = resolver.query(previous, arrayOf(MediaStore.Downloads._ID), null, null, null)
+                        ?.use { it.moveToFirst() } == true
+                    if (exists) {
+                        resolver.openOutputStream(previous, "wt")?.use { output ->
+                            FileInputStream(source).use { it.copyTo(output) }
+                        } ?: return null
+                        return previousExport
+                    }
+                }
                 val values = ContentValues().apply {
                     put(MediaStore.Downloads.DISPLAY_NAME, source.name)
                     put(MediaStore.Downloads.MIME_TYPE, mimeType(source))
@@ -661,13 +712,12 @@ class PotchDataLogger(context: Context, private val closedFileExporter: ((File) 
                     )
                     put(MediaStore.Downloads.IS_PENDING, 1)
                 }
-                val resolver = context.contentResolver
                 val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
                     ?: return null
                 try {
                     resolver.openOutputStream(uri)?.use { output ->
                         FileInputStream(source).use { input -> input.copyTo(output) }
-                    } ?: return null
+                    } ?: throw java.io.IOException("Download output stream unavailable")
                     values.clear()
                     values.put(MediaStore.Downloads.IS_PENDING, 0)
                     resolver.update(uri, values, null, null)
@@ -679,7 +729,8 @@ class PotchDataLogger(context: Context, private val closedFileExporter: ((File) 
             } else {
                 val downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
                 val directory = File(downloads, DOWNLOAD_SUBDIRECTORY).apply { mkdirs() }
-                val target = uniqueTarget(directory, source.name)
+                val target = previousExport?.let(::File)?.takeIf { it.isFile }
+                    ?: uniqueTarget(directory, source.name)
                 runCatching {
                     FileInputStream(source).use { input ->
                         FileOutputStream(target).use { output -> input.copyTo(output) }

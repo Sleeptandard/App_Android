@@ -1,6 +1,7 @@
 package com.leejang.sleeptandard.Potch
 
 import android.app.Application
+import android.content.Context
 import android.content.Intent
 import android.content.IntentSender
 import android.os.Build
@@ -8,12 +9,12 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.leejang.sleeptandard.Potch.PotchBleForegroundService
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.File
 
 internal sealed interface PotchRegistrationStage {
     data object FindingApproval : PotchRegistrationStage
@@ -22,7 +23,11 @@ internal sealed interface PotchRegistrationStage {
     data class Connect(val companionAvailable: Boolean) : PotchRegistrationStage
 }
 
-internal data class PotchDeviceRegistration(val address: String, val stage: PotchRegistrationStage)
+internal data class PotchDeviceRegistration(
+    val address: String,
+    val stage: PotchRegistrationStage,
+    val flow: String
+)
 
 class PotchBleViewModel(
     application: Application
@@ -115,30 +120,40 @@ class PotchBleViewModel(
     internal fun beginPotchRegistration(address: String) {
         if (_deviceRegistration.value != null) return
         val context = getApplication<Application>().applicationContext
-        if (!PotchCompanionDevice.isSupported(context) ||
-            PotchCompanionDevice.isAssociated(context, address) ||
-            !PotchBleForegroundService.pauseDiscoveryForApproval(address)
-        ) {
-            selectPotch(address)
+        val flow = newPotchConnectionId()
+        val debug = PotchDebugLog(context)
+        val approval = when {
+            !PotchCompanionDevice.isSupported(context) -> "unsupported"
+            PotchCompanionDevice.isAssociated(context, address) -> "already_associated"
+            !PotchBleForegroundService.pauseDiscoveryForApproval(address) -> "selection_unavailable"
+            else -> "requested"
+        }
+        debug.connectionEvent("potch_selected", "approval=$approval", flow)
+        if (approval != "requested") {
+            selectPotch(address, flow)
             return
         }
         val attempt = ++registrationAttempt
-        _deviceRegistration.value = PotchDeviceRegistration(address, PotchRegistrationStage.FindingApproval)
+        val registration = PotchDeviceRegistration(address, PotchRegistrationStage.FindingApproval, flow)
+        _deviceRegistration.value = registration
         PotchCompanionDevice.associate(
             context,
             address,
+            flow,
             onConfirmation = { sender ->
                 if (registrationAttempt == attempt &&
                     _deviceRegistration.value?.stage == PotchRegistrationStage.FindingApproval
                 ) {
-                    _deviceRegistration.value = PotchDeviceRegistration(address, PotchRegistrationStage.ShowApproval(sender))
+                    debug.connectionEvent("companion_approval_ready", flow = flow)
+                    _deviceRegistration.value = registration.copy(stage = PotchRegistrationStage.ShowApproval(sender))
                 }
             },
             onComplete = { success ->
                 if (registrationAttempt == attempt &&
                     _deviceRegistration.value?.stage == PotchRegistrationStage.FindingApproval
                 ) {
-                    _deviceRegistration.value = PotchDeviceRegistration(address, PotchRegistrationStage.Connect(success))
+                    debug.connectionEvent("companion_approval_result", "source=callback associated=$success", flow)
+                    _deviceRegistration.value = registration.copy(stage = PotchRegistrationStage.Connect(success))
                 }
             }
         )
@@ -149,36 +164,42 @@ class PotchBleViewModel(
             return false
         }
         _deviceRegistration.value = registration.copy(stage = PotchRegistrationStage.AwaitingApproval)
+        PotchDebugLog(getApplication()).connectionEvent("companion_approval_launch", flow = registration.flow)
         return true
     }
 
-    internal fun onCompanionApprovalResult() {
+    internal fun onCompanionApprovalResult(result: String) {
         val registration = _deviceRegistration.value ?: return
         if (registration.stage != PotchRegistrationStage.AwaitingApproval) return
         val context = getApplication<Application>().applicationContext
         val associated = PotchCompanionDevice.isAssociated(context, registration.address)
+        PotchDebugLog(context).connectionEvent(
+            "companion_approval_result", "source=chooser result=$result associated=$associated", registration.flow
+        )
         _deviceRegistration.value = registration.copy(stage = PotchRegistrationStage.Connect(associated))
     }
 
     internal fun continuePotchRegistration(registration: PotchDeviceRegistration) {
         if (_deviceRegistration.value != registration || registration.stage !is PotchRegistrationStage.Connect) return
         _deviceRegistration.value = null
-        selectPotch(registration.address)
+        selectPotch(registration.address, registration.flow)
     }
 
     internal fun cancelPotchRegistration(): Boolean {
-        if (_deviceRegistration.value == null) return false
+        val registration = _deviceRegistration.value ?: return false
         registrationAttempt++
         _deviceRegistration.value = null
+        PotchDebugLog(getApplication()).connectionEvent("potch_registration_cancelled", flow = registration.flow)
         cancelDeviceDiscovery()
         return true
     }
 
-    private fun selectPotch(address: String) {
+    private fun selectPotch(address: String, flow: String) {
         val context = getApplication<Application>().applicationContext
         val intent = Intent(context, PotchBleForegroundService::class.java).apply {
             action = PotchBleForegroundService.ACTION_SELECT_DEVICE
             putExtra(PotchBleForegroundService.EXTRA_DEVICE_ADDRESS, address)
+            putExtra(PotchBleForegroundService.EXTRA_CONNECTION_FLOW, flow)
         }
         ContextCompat.startForegroundService(context, intent)
     }
@@ -236,109 +257,50 @@ class PotchBleViewModel(
     private val _lastExportMessage = MutableStateFlow<String?>(null)
     val lastExportMessage: StateFlow<String?> = _lastExportMessage
 
-    fun refreshInternalLogFiles() {
-        val context = getApplication<Application>().applicationContext
+    private val _internalLogFilesBusy = MutableStateFlow(false)
+    val internalLogFilesBusy: StateFlow<Boolean> = _internalLogFilesBusy
 
-        viewModelScope.launch {
-            val files = withContext(Dispatchers.IO) {
-                PotchDataLogger.listInternalLogFiles(context)
-            }
-
-            _internalLogFiles.value = files
-        }
-    }
+    fun refreshInternalLogFiles() = runLogFileTask()
 
     fun exportSelectedInternalLogFiles(fileNames: List<String>) {
-        val context = getApplication<Application>().applicationContext
-
-        viewModelScope.launch {
-            _lastExportMessage.value = "파일 내보내는 중..."
-
-            val exportedPaths = withContext(Dispatchers.IO) {
-                PotchDataLogger.exportInternalLogFilesToDownloads(
-                    context = context,
-                    fileNames = fileNames
-                )
-            }
-
-            _lastExportMessage.value =
-                if (exportedPaths.isEmpty()) {
-                    "내보낸 파일이 없습니다."
-                } else {
-                    "${exportedPaths.size}개 파일을 Download/PotchLogs로 내보냈습니다."
-                }
-
-            refreshInternalLogFiles()
+        if (fileNames.isEmpty()) return
+        runLogFileTask("파일을 내려받는 중입니다.") { context ->
+            val count = PotchDataLogger.exportInternalLogFilesToDownloads(context, fileNames).size
+            if (count == 0) "내려받은 파일이 없습니다."
+            else "${fileNames.size}개 중 ${count}개를 Download/PotchLogs에 저장했습니다."
         }
     }
+
     fun deleteInternalLogFiles(fileNames: List<String>) {
-        val context = getApplication<Application>().applicationContext
-
-        viewModelScope.launch {
-            val isDeleteAll = fileNames.isEmpty()
-
-            _lastExportMessage.value =
-                if (isDeleteAll) {
-                    "전체 로그 파일 삭제 중..."
-                } else {
-                    "선택한 로그 파일 삭제 중..."
-                }
-
-            val deletedCount = withContext(Dispatchers.IO) {
-                val dir = File(context.filesDir, "PotchLogs")
-
-                if (!dir.exists() || !dir.isDirectory) {
-                    return@withContext 0
-                }
-
-                val targets = if (isDeleteAll) {
-                    dir.listFiles()
-                        ?.filter { file ->
-                            file.isFile && isSupportedInternalLogFile(file)
-                        }
-                        ?: emptyList()
-                } else {
-                    fileNames.distinct().mapNotNull { fileName ->
-                        val file = File(dir, fileName)
-
-                        val isInsideLogDir = runCatching {
-                            file.canonicalFile.parentFile == dir.canonicalFile
-                        }.getOrDefault(false)
-
-                        if (isInsideLogDir && file.exists() && file.isFile && isSupportedInternalLogFile(file)) {
-                            file
-                        } else {
-                            null
-                        }
-                    }
-                }
-
-                targets.count { file ->
-                    file.delete()
-                }
-            }
-
-            _lastExportMessage.value =
-                if (isDeleteAll) {
-                    if (deletedCount == 0) {
-                        "삭제할 내부 로그 파일이 없습니다."
-                    } else {
-                        "내부 로그 파일 ${deletedCount}개를 삭제했습니다."
-                    }
-                } else {
-                    if (deletedCount == 0) {
-                        "선택한 로그 파일 중 삭제된 파일이 없습니다."
-                    } else {
-                        "선택한 로그 파일 ${deletedCount}개를 삭제했습니다."
-                    }
-                }
-
-            refreshInternalLogFiles()
+        if (fileNames.isEmpty()) return
+        runLogFileTask("파일을 삭제하는 중입니다.") { context ->
+            val result = PotchDataLogger.deleteSelectedInternalLogFiles(context, fileNames)
+            val status = "${fileNames.size}개 중 ${result.deleted}개를 앱 저장소에서 삭제했습니다."
+            if (result.recording > 0) "$status 기록 중인 ${result.recording}개는 삭제하지 않았습니다."
+            else status
         }
     }
 
-    private fun isSupportedInternalLogFile(file: File): Boolean {
-        val ext = file.extension.lowercase()
-        return ext == "bin" || ext == "csv" || ext == "txt"
+    private fun runLogFileTask(progress: String? = null, action: ((Context) -> String)? = null) {
+        if (_internalLogFilesBusy.value) return
+        _internalLogFilesBusy.value = true
+        if (progress != null) _lastExportMessage.value = progress
+        val context = getApplication<Application>().applicationContext
+        viewModelScope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    val status = action?.invoke(context)
+                    PotchDataLogger.listInternalLogFiles(context) to status
+                }
+                _internalLogFiles.value = result.first
+                result.second?.let { _lastExportMessage.value = it }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                _lastExportMessage.value = "로그파일을 처리하지 못했습니다. 다시 시도해 주세요."
+            } finally {
+                _internalLogFilesBusy.value = false
+            }
+        }
     }
 }

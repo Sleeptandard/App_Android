@@ -23,6 +23,7 @@ import com.leejang.sleeptandard.Potch.PotchDataLogger
 import com.leejang.sleeptandard.Potch.AlarmLogSessionStore
 import com.leejang.sleeptandard.Prefs.AlarmPreferences
 import com.leejang.sleeptandard.Potch.PotchSleepRecovery
+import com.leejang.sleeptandard.Potch.PotchSessionEvents
 import com.leejang.sleeptandard.R
 import java.io.File
 import java.text.SimpleDateFormat
@@ -192,11 +193,15 @@ class AlarmReceiver : BroadcastReceiver() {
             // 앱 업데이트 전에 예약된 정시 PendingIntent와의 호환 처리.
             else -> if (targetTimeMillis > 0L) "정시 알람" else "각성 알람"
         }
-        AlarmRingFileLogger.writeNewAndExport(
-            context = context,
-            ringTimeMillis = actualRingTimeMillis,
-            alarmType = alarmType
-        )
+        val recorded = logSessionId?.let {
+            val events = PotchSessionEvents(context)
+            val saved = events.ring(it, alarmType == "각성 알람", actualRingTimeMillis,
+                intent.getDoubleExtra(AlarmScheduler.EXTRA_TRIGGER_SCORE, Double.NaN).takeIf(Double::isFinite))
+            (context.applicationContext as? android.app.Application)?.let(events::observeActivityLifecycle)
+            events.monitor()
+            saved
+        } == true
+        if (!recorded) AlarmRingFileLogger.writeNewAndExport(context, actualRingTimeMillis, alarmType)
 
         // 2) 알람 채널 생성
         createAlarmChannel(context)

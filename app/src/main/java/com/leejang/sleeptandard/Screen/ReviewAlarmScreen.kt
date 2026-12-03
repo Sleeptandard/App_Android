@@ -70,7 +70,7 @@ import kotlin.math.roundToInt
 
 @Composable
 fun ReviewAlarmScreen(
-    onSubmit: () -> Unit = {}   // 선택값 전달 콜백
+    onSubmit: (Int) -> Unit = {}
 ) {
 
     val linearGradation = Brush.verticalGradient(
@@ -130,8 +130,7 @@ fun ReviewAlarmScreen(
             modifier = Modifier
                 .clip(RoundedCornerShape(100.dp))
                 .clickable{
-                    // TODO: 백엔드 연결 로직
-                    onSubmit()
+                    onSubmit((feedbackScore * 4).roundToInt() + 1)
                 },
             contentAlignment = Alignment.Center
         ){

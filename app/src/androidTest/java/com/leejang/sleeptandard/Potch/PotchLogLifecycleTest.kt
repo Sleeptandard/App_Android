@@ -61,6 +61,30 @@ class PotchLogLifecycleTest {
         assertNull(logger.getWorkingStabilityEpisodeLogPath())
     }
 
+    @Test fun deletingSelectedLogsPreservesActiveFilesAndUnselectedLogs() {
+        val now = System.currentTimeMillis()
+        val active = AlarmLogSessionStore(context).schedule(1, now + 60_000L, now, connected = false)
+        val logger = logger()
+        logger.syncAlarmFiles(listOf(active), now)
+        logger.startBleLogging()
+        logger.logRawPacket(now, packet)
+        logger.logDpAndScores(now, ArousalState())
+        val logDirectory = File(directory, PotchDataLogger.INTERNAL_LOG_DIR_NAME)
+        val recording = PotchDataLogger.listInternalLogFiles(context).map { it.name }
+        assertEquals(4, recording.size)
+        val selected = File(logDirectory, "finished.csv").apply { writeText("selected") }
+        val unselected = File(logDirectory, "keep.txt").apply { writeText("unselected") }
+
+        assertEquals(0, PotchDataLogger.deleteSelectedInternalLogFiles(context, emptyList()).deleted)
+        val result = PotchDataLogger.deleteSelectedInternalLogFiles(context, recording + selected.name)
+
+        assertEquals(1, result.deleted)
+        assertEquals(recording.size, result.recording)
+        assertFalse(selected.exists())
+        assertTrue(unselected.exists())
+        assertTrue(recording.all { File(logDirectory, it).exists() })
+    }
+
     @Test fun alarmFilesResumeAtSamePathAndKeepTimestampGapAfterRecovery() {
         val first = logger()
         first.syncAlarmFiles(listOf(session), 1_000L)
@@ -179,6 +203,30 @@ class PotchLogLifecycleTest {
         assertFalse(recovery.previousOwnerWasStoppedByUser(session.id))
     }
 
+    @Test fun connectionEventsKeepRecoveryAndGattIdsInTheActiveDebugTxt() {
+        val debug = PotchDebugLog(context)
+        debug.connectionEvent("companion_presence", "state=appeared", "early", session = session)
+        assertNull(debug.path())
+
+        debug.start()
+        debug.associateSession(session.id)
+        val flow = "recovery-1"
+        val firstGatt = "gatt-1"
+        val secondGatt = "gatt-2"
+        debug.connectionEvent("companion_presence", "state=appeared", flow, session = session.copy(revision = 2))
+        debug.connectionEvent("companion_gatt_reregistered", "waitMs=185000", flow, firstGatt)
+        debug.connectionEvent("notify_subscribed", "autoConnect=true", flow, secondGatt)
+        debug.connectionEvent("companion_recovery_scan", "error=old\ncallback", flow, secondGatt)
+
+        val lines = File(requireNotNull(debug.path())).readLines().filter { "flow=$flow" in it }
+        assertEquals(4, lines.size)
+        assertTrue(lines.all { "pid=${android.os.Process.myPid()} session=${session.id} " in it })
+        assertTrue("event=companion_presence " in lines[0] && "revision=2 " in lines[0])
+        assertTrue("event=companion_gatt_reregistered " in lines[1] && "gatt=$firstGatt " in lines[1])
+        assertTrue("event=notify_subscribed " in lines[2] && "gatt=$secondGatt " in lines[2])
+        assertTrue(lines[3].endsWith("error=old callback"))
+    }
+
     @Test fun sessionMetadataAndStabilityIdentitySurviveRecreation() {
         val store = AlarmLogSessionStore(context)
         val now = System.currentTimeMillis()
@@ -205,7 +253,7 @@ class PotchLogLifecycleTest {
         assertEquals(rawPath, restored.getWorkingLogPath())
     }
 
-    @Test fun cancelAndRearmAppendV640AndBothCsvLogsToTheOriginalFiles() {
+    @Test fun cancelAndRearmAppendV640AndCombinedCsvToTheOriginalFiles() {
         val logger = logger()
         val processor = PotchDataProcessor(dataLogger = logger)
         val now = System.currentTimeMillis()
@@ -223,23 +271,19 @@ class PotchLogLifecycleTest {
             now + 1_000L, connected = true).single()
         logger.syncAlarmFiles(listOf(tail), now + 1_000L)
         logger.logV640RawPacket(now + 1_500L, sensorPacket(0x6E, 163))
-        logger.logV640DpFrame(now + 1_500L, frame, 64)
-        logger.logPreAicScores(now + 1_500L, score)
+        logger.logDpAndScores(now + 1_500L, score, frame, 64)
         val resumed = AlarmLogSessionPolicy.schedule(listOf(tail), 1, now + 60_000L,
             now + 2_000L, "new-id", connected = true)
         logger.syncAlarmFiles(resumed, now + 2_000L)
         logger.logV640RawPacket(now + 2_500L, sensorPacket(0x6E, 163))
-        logger.logV640DpFrame(now + 2_500L, frame, 64)
-        logger.logPreAicScores(now + 2_500L, score)
+        logger.logDpAndScores(now + 2_500L, score, frame, 64)
 
         assertEquals(raw.absolutePath, logger.getWorkingLogPath())
         assertEquals(initialBytes + 2 * (163 + 10), raw.length())
         assertEquals(firstFiles, PotchDataLogger.listInternalLogFiles(context).map { it.name }.toSet())
-        for (format in listOf(PotchDpFeatureLog, PotchPreAicScoreLog)) {
-            val csv = raw.resolveSibling(format.fileName(now))
-            assertEquals(4, csv.readLines().size)
-            assertEquals((now + 2_500L).toString(), csv.readLines().last().substringBefore(','))
-        }
+        val csv = raw.resolveSibling(PotchDpScoreLog.fileName(now))
+        assertEquals(4, csv.readLines().size)
+        assertEquals((now + 2_500L).toString(), csv.readLines().last().substringBefore(','))
         assertTrue(exported.isEmpty())
     }
 
@@ -436,55 +480,47 @@ class PotchLogLifecycleTest {
         assertTrue(raw640.name in exported)
     }
 
-    @Test fun dpTicksWriteFeatureAndScoreCsvsAndResumeUntilTheAlarmTailEnds() {
+    @Test fun dpTicksWriteCombinedFeatureAndScoreCsvUntilTheAlarmTailEnds() {
         val timedSession = session.copy(alarmSetAtMillis = 5_000L)
         val first = logger()
         val processor = PotchDataProcessor(dataLogger = first, elapsedRealtime = { 0L })
         processor.processIncomingData(sensorPacket(0x5A, 190))
         processor.processV640Tick()
-        val name = PotchDpFeatureLog.fileName(timedSession.alarmSetAtMillis)
-        val scoreName = PotchPreAicScoreLog.fileName(timedSession.alarmSetAtMillis)
+        val name = PotchDpScoreLog.fileName(timedSession.alarmSetAtMillis)
         fun internalLog(name: String) = PotchDataLogger.listInternalLogFiles(context).find { it.name == name }
         assertNull(internalLog(name))
-        assertNull(internalLog(scoreName))
 
         first.syncAlarmFiles(listOf(timedSession), 1_000L)
         processor.processIncomingData(sensorPacket(0x6E, 163))
         processor.processV640Tick()
         val file = File(requireNotNull(internalLog(name)).absolutePath)
-        val scoreFile = File(requireNotNull(internalLog(scoreName)).absolutePath)
         assertEquals(2, file.readLines().size)
-        val firstScoreRow = scoreFile.readLines().last()
+        val firstRow = file.readLines().last()
         val arousal = processor.state.value.arousalState
-        val firstTimestamp = firstScoreRow.substringBefore(',').toLong()
-        assertEquals(PotchPreAicScoreLog.encodeRow(firstTimestamp, arousal).decodeToString().trimEnd(), firstScoreRow)
+        val firstTimestamp = firstRow.substringBefore(',').toLong()
+        val expectedScores = PotchPreAicScoreLog.encodeRow(firstTimestamp, arousal).decodeToString().trimEnd().substringAfter(',')
+        assertTrue(firstRow.endsWith(",$expectedScores"))
+        assertEquals(PotchDpScoreLog.columns.size + 1, firstRow.split(',').size)
         first.closeHandlesForRecovery()
         file.appendText("partial")
-        scoreFile.appendText("partial")
 
         val second = logger()
         val now = System.currentTimeMillis()
         val tail = timedSession.copy(phase = AlarmLogPhase.RINGING).dismiss(now)
         second.syncAlarmFiles(listOf(tail), now)
         val frame = requireNotNull(processor.state.value.v640Frame)
-        second.logV640DpFrame(tail.rawStopAtMillis - 1L, frame, 64)
-        second.logV640DpFrame(tail.rawStopAtMillis, frame, 64)
-        second.logPreAicScores(tail.rawStopAtMillis - 1L, arousal)
-        second.logPreAicScores(tail.rawStopAtMillis, arousal)
+        second.logDpAndScores(tail.rawStopAtMillis - 1L, arousal, frame, 64)
+        second.logDpAndScores(tail.rawStopAtMillis, arousal, frame, 64)
         second.syncAlarmFiles(listOf(tail), tail.rawStopAtMillis)
 
         val rows = file.readLines()
         assertEquals(3, rows.size)
-        assertEquals(PotchDpFeatureLog.header.trimEnd(), rows.first())
+        assertEquals(PotchDpScoreLog.header.trimEnd(), rows.first())
         assertEquals((tail.rawStopAtMillis - 1L).toString(), rows.last().substringBefore(','))
         assertTrue(rows[1].substringBefore(',').toLong() < rows.last().substringBefore(',').toLong())
         assertTrue(name in exported)
-        assertEquals(
-            listOf(PotchPreAicScoreLog.header.trimEnd(), firstScoreRow,
-                PotchPreAicScoreLog.encodeRow(tail.rawStopAtMillis - 1L, arousal).decodeToString().trimEnd()),
-            scoreFile.readLines()
-        )
-        assertTrue(scoreName in exported)
+        assertTrue(rows.last().endsWith(",$expectedScores"))
+        assertTrue(PotchDataLogger.listInternalLogFiles(context).none { it.name.startsWith("preAIC_score_") })
     }
 
     @Test fun legacyBurstAlsoWritesThePublishedArousalScores() {
@@ -492,13 +528,75 @@ class PotchLogLifecycleTest {
         logger.syncAlarmFiles(listOf(session), 1_000L)
         val processor = PotchDataProcessor(dataLogger = logger)
         repeat(8) { sequence -> processor.processIncomingData(sensorPacket(0x5A, 142, sequence)) }
-        val featureName = PotchPreAicScoreLog.fileName(session.alarmSetAtMillis)
+        val featureName = PotchDpScoreLog.fileName(session.alarmSetAtMillis)
         val file = PotchDataLogger.listInternalLogFiles(context).single { it.name == featureName }
         val rows = File(file.absolutePath).readLines()
         assertEquals(2, rows.size)
         val arousal = processor.state.value.arousalState
         val timestamp = rows.last().substringBefore(',').toLong()
-        assertEquals(PotchPreAicScoreLog.encodeRow(timestamp, arousal).decodeToString().trimEnd(), rows.last())
+        assertEquals(PotchDpScoreLog.encodeRow(timestamp, arousal, null, 0).decodeToString().trimEnd(), rows.last())
+    }
+
+    @Test fun eventCsvKeepsTheAndroidScoreAndAppendsFeedbackAfterClosing() {
+        val exports = mutableListOf<Pair<String, Boolean>>()
+        val events = PotchSessionEvents(context) { name, update -> exports.add(name to update) }
+        val store = AlarmLogSessionStore(context)
+        val now = System.currentTimeMillis()
+        val scheduled = store.schedule(1, now + 60_000, now, connected = false)
+        events.alarmSet(scheduled, "sound,\"name\"", true)
+        events.windowOpened(scheduled, now + 1_000)
+        events.windowOpened(scheduled, now + 1_100)
+        events.snapshot(scheduled, now + 2_000)
+        val file = File(File(directory, "PotchLogs"), requireNotNull(events.activeFilename(scheduled.id)))
+        val sessionLogger = logger()
+        sessionLogger.syncAlarmFiles(listOf(scheduled), now)
+        sessionLogger.logV640RawPacket(now + 2_500, sensorPacket(0x6E, 163))
+        val rawName = File(requireNotNull(sessionLogger.getWorkingLogPath())).name
+        assertEquals(scheduled.id, store.ring(1, scheduled.targetTimeMillis))
+        assertTrue(events.ring(scheduled.id, true, now + 3_000, 84.25))
+        val ended = requireNotNull(store.dismiss(scheduled.id, connected = false))
+        events.dismissed(ended, now + 4_000)
+        store.removeFinished(setOf(scheduled.id))
+        events.feedback(scheduled.id, 4)
+        events.feedback(scheduled.id, 5)
+
+        val rows = file.readLines()
+        assertEquals(26, rows.first().split(',').size)
+        assertTrue(rows[2].endsWith("vib=true\""))
+        assertTrue(rows.any { it.contains("paired_bin=$rawName") })
+        assertEquals(1, rows.count { ",WINDOW_OPENED," in it })
+        val trigger = rows.single { ",SMART_WAKE_TRIGGERED," in it }.split(',')
+        assertEquals("android_pre_aic", trigger[5])
+        assertEquals("84.25", trigger[6])
+        assertEquals("80.00", trigger[7])
+        assertEquals("", trigger[13])
+        assertTrue(rows.last().contains(",WAKE_FEEDBACK,") && rows.last().endsWith("freshness=4"))
+        assertEquals(listOf(file.name to false, file.name to true), exports)
+        assertNull(events.activeFilename(scheduled.id))
+    }
+
+    @Test fun eventCsvResumesAfterATruncatedRowAndDoesNotDuplicateItsTerminalEvent() {
+        val events = PotchSessionEvents(context) { _, _ -> }
+        val now = System.currentTimeMillis()
+        val session = AlarmLogSessionStore(context).schedule(1, now + 60_000, now, connected = false)
+        events.alarmSet(session, "", false)
+        val csv = File(File(directory, "PotchLogs"), requireNotNull(events.activeFilename(session.id)))
+        val prefs = context.getSharedPreferences("potch_session_events", Context.MODE_PRIVATE)
+        val ownerKey = "owner:${session.id}"
+
+        csv.appendText("interrupted row")
+        assertTrue(prefs.edit().putString(ownerKey, "previous-process").commit())
+        assertTrue(events.snapshot(session, now + 1_000))
+        assertTrue(events.snapshot(session, now + 2_000))
+        val closed = session.close(now + 3_000)
+        events.finish(closed, "manual_stop", now + 3_000)
+        assertTrue(prefs.edit().remove("ended:${session.id}").putString(ownerKey, "previous-process").commit())
+        events.finish(closed, "manual_stop", now + 4_000)
+
+        val rows = csv.readLines()
+        assertEquals(1, rows.count { ",SESSION_RECOVERED," in it })
+        assertEquals(1, rows.count { ",SESSION_END," in it })
+        assertFalse(rows.any { "interrupted row" in it })
     }
 
     private fun sensorPacket(type: Int, size: Int, sequence: Int = 0): ByteArray {

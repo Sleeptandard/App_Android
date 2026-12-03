@@ -16,6 +16,7 @@ import androidx.work.workDataOf
 import com.leejang.sleeptandard.Potch.AlarmLogPhase
 import com.leejang.sleeptandard.Potch.AlarmLogSessionStore
 import com.leejang.sleeptandard.Potch.PotchBleForegroundService
+import com.leejang.sleeptandard.Potch.PotchSessionEvents
 import java.io.IOException
 import java.util.Locale
 import java.util.concurrent.TimeUnit
@@ -24,11 +25,18 @@ import java.util.concurrent.TimeUnit
 object SleepSessionStartManager {
     private const val UNIQUE_WORK_PREFIX = "sleep_session_start_"
 
-    fun createOrUpdate(context: Context, alarmId: Int, targetTimeMillis: Long, alarmSetAtMillis: Long) {
+    fun createOrUpdate(
+        context: Context, alarmId: Int, targetTimeMillis: Long, alarmSetAtMillis: Long,
+        sound: String, vibration: Boolean
+    ) {
         val appContext = context.applicationContext
         val store = AlarmLogSessionStore(appContext)
         val session = store.schedule(alarmId, targetTimeMillis, alarmSetAtMillis,
             connected = PotchBleForegroundService.isSensingConnected())
+        PotchSessionEvents(appContext).apply {
+            alarmSet(session, sound, vibration)
+            monitor()
+        }
         PotchBleForegroundService.requestStartAlarmRecording(appContext, session)
         if (session.serverSessionId != null) return
 
