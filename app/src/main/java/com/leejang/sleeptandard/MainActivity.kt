@@ -17,6 +17,7 @@ import com.leejang.sleeptandard.ui.theme.Sleeptandard_MVP_DemoTheme
 import com.leejang.sleeptandard.Permission.checkFullScreenIntentPermission
 import com.leejang.sleeptandard.Permission.checkNotificationPermission
 import com.leejang.sleeptandard.Permission.checkSetExactAlarms
+import com.leejang.sleeptandard.Potch.PotchDebugLog
 import com.leejang.sleeptandard.Prefs.AlarmPreferences
 import com.leejang.sleeptandard.backend.SupabaseClientProvider
 import io.github.jan.supabase.auth.auth
@@ -70,6 +71,9 @@ class MainActivity : ComponentActivity() {
         val splash = installSplashScreen()
 
         super.onCreate(savedInstanceState)
+        lifecycleScope.launch(Dispatchers.IO) {
+            PotchDebugLog(applicationContext).recoverPreviousExit()
+        }
 
         Log.i(
             WTF_TAG,

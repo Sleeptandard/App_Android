@@ -38,6 +38,27 @@ class AlarmLogSessionPolicyTest {
         assertTrue(ringing.recordsStability)
     }
 
+    @Test fun recoverySurvivesLongBleGapOnlyForTheCurrentReservation() {
+        val session = scheduled().single()
+        val afterSevenMinutes = start + 7 * 60_000
+        assertTrue(AlarmLogSessionPolicy.canRecover(session, afterSevenMinutes, 900_000, false))
+        assertFalse(AlarmLogSessionPolicy.canRecover(session, afterSevenMinutes, 950_000, false))
+        assertFalse(AlarmLogSessionPolicy.canRecover(session, 900_000, 900_000, false))
+    }
+
+    @Test fun recoveryStopsAtCancellationOrDismissalEvenIfAdditionalSensingCanStillRecord() {
+        val tail = AlarmLogSessionPolicy.cancel(scheduled(), 900_000, 2_000, connected = true).single()
+        assertTrue(tail.recordsRaw(3_000))
+        assertFalse(AlarmLogSessionPolicy.canRecover(tail, 3_000, 900_000, false))
+        val ringing = AlarmLogSessionPolicy.ring(scheduled(), 7, 900_000).single()
+        assertTrue(AlarmLogSessionPolicy.canRecover(ringing, 900_100, null, true))
+        assertFalse(AlarmLogSessionPolicy.canRecover(ringing, 900_100, null, false))
+        val dismissed = ringing.dismiss(900_200)
+        assertTrue(dismissed.recordsRaw(900_300))
+        assertFalse(AlarmLogSessionPolicy.canRecover(dismissed, 900_300, null, false))
+        assertFalse(AlarmLogSessionPolicy.canRecover(dismissed.close(900_300), 900_400, null, false))
+    }
+
     @Test fun dismissalStopsStabilityNowAndRawExactlyFiveMinutesLater() {
         val ringing = AlarmLogSessionPolicy.ring(scheduled(), 7, 900_000L)
         val stopped = AlarmLogSessionPolicy.dismiss(ringing, "a", 910_000L).single()

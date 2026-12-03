@@ -114,6 +114,83 @@ class PotchV640ProcessorTest {
     }
 
     @Test
+    fun readyStreamingPublishesFiveLiveWaveformsAndClearsExpiredSamples() {
+        var uptime = 0L
+        val processor = PotchDataProcessor(elapsedRealtime = { uptime })
+        for (second in 0 until 12) {
+            uptime = second * 1_000L
+            for (i in 0 until 32) {
+                val seq = second * 32 + i
+                processor.processIncomingData(opticalPacket(false, seq, seq * 1_000L / 32,
+                    generateSignal = true))
+            }
+            for (i in 0 until 10) {
+                val seq = second * 10 + i
+                processor.processIncomingData(ecgPacket(false, seq, seq * 100L, generateSignal = true))
+            }
+            processor.processV640Tick()
+        }
+
+        val state = processor.state.value
+        val waveforms = state.v640LiveWaveforms
+        assertEquals(8 * V640LiveWaveforms.GREEN_RATE_HZ, waveforms.greenRaw.size)
+        assertEquals(waveforms.greenRaw.size, waveforms.greenHeart.size)
+        assertEquals(12 * V640LiveWaveforms.GREEN_RESPIRATION_RATE_HZ, waveforms.greenRespiration.size)
+        assertEquals(8 * V640Waveforms.ECG_RATE_HZ, waveforms.electrical.ecg.size)
+        assertEquals(12 * V640Waveforms.RESPIRATION_RATE_HZ, waveforms.electrical.respiration.size)
+        for (samples in listOf(waveforms.greenHeart, waveforms.greenRespiration,
+            waveforms.electrical.ecg, waveforms.electrical.respiration)) {
+            assertTrue(samples.all { it.isFinite() } && samples.max() > samples.min())
+        }
+        assertNull(state.v640Frame)
+        assertNull(state.arousalState.hrBpm)
+        assertEquals(0, state.parsedSuperFrameCount)
+
+        processor.processIncomingData(ecgPacket(false, 120, 12_000L, status = 0xC40000))
+        processor.processV640Tick()
+        assertTrue(processor.state.value.v640LiveWaveforms.leadOff)
+        assertEquals(V640Waveforms(), processor.state.value.v640LiveWaveforms.electrical)
+        assertEquals(waveforms.greenRaw, processor.state.value.v640LiveWaveforms.greenRaw)
+
+        uptime += 3_000L
+        processor.processV640Tick()
+        assertEquals(V640LiveWaveforms(), processor.state.value.v640LiveWaveforms)
+    }
+
+    @Test
+    fun saturatedImpedanceHidesTheRespirationTraceOnlyUntilSamplesRecover() {
+        for (active in listOf(false, true)) {
+            for (rail in listOf(-0x800000, 0x7FFFFF)) {
+                var uptime = 0L
+                val processor = PotchDataProcessor(elapsedRealtime = { uptime })
+                for (seq in 0 until 10) {
+                    uptime = seq * 100L
+                    val packet = ecgPacket(active, seq, uptime, generateSignal = true)
+                    for (sample in 0 until 25) put24be(packet, 11 + 6 * sample, rail)
+                    finishCrc(packet)
+                    processor.processIncomingData(packet)
+                }
+                processor.processV640Tick()
+
+                val saturated = processor.state.value.v640LiveWaveforms
+                assertTrue(saturated.respirationSaturated)
+                assertFalse(saturated.leadOff)
+                assertTrue(saturated.electrical.ecg.isNotEmpty())
+                assertTrue(saturated.electrical.respiration.isEmpty())
+
+                for (seq in 10 until 20) {
+                    uptime = seq * 100L
+                    processor.processIncomingData(ecgPacket(active, seq, uptime, generateSignal = true))
+                }
+                processor.processV640Tick()
+                val recovered = processor.state.value.v640LiveWaveforms
+                assertFalse(recovered.respirationSaturated)
+                assertTrue(recovered.electrical.respiration.isNotEmpty())
+            }
+        }
+    }
+
+    @Test
     fun activeDualStreamFeedsEcgHeartRateAndImpedanceRespirationToAndroidScoring() {
         var uptime = 0L
         val processor = PotchDataProcessor(elapsedRealtime = { uptime })
@@ -149,6 +226,8 @@ class PotchV640ProcessorTest {
         assertEquals(300, waveforms.respiration.size)
         assertTrue(waveforms.ecg.all { it.isFinite() } && waveforms.ecg.max() > waveforms.ecg.min())
         assertTrue(waveforms.respiration.all { it.isFinite() } && waveforms.respiration.max() > waveforms.respiration.min())
+        assertEquals(waveforms, state.v640LiveWaveforms.electrical)
+        assertTrue(state.v640LiveWaveforms.greenHeart.isNotEmpty())
 
         processor.processIncomingData(ecgPacket(true, 750, 75_000L, status = 0xC40000))
         processor.processV640Tick()

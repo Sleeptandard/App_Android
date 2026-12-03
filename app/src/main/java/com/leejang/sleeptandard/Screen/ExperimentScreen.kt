@@ -1079,7 +1079,7 @@ private fun ActionButton(
 }
 
 @Composable
-private fun SignalCanvas(
+internal fun SignalCanvas(
     samples: List<Double>,
     detected: List<Int>,
     accepted: List<Int>,

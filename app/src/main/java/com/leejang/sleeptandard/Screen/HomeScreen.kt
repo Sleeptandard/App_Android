@@ -526,6 +526,7 @@ fun HomeScreen(
                     }
                 )
 
+                /*
                 Button(
                     modifier = Modifier.fillMaxWidth().height(40.dp),
                     onClick = goExperimentScreen
@@ -534,6 +535,8 @@ fun HomeScreen(
                         text = "실험장"
                     )
                 }
+
+                 */
 
                 Spacer(Modifier.height(25.dp))
             }

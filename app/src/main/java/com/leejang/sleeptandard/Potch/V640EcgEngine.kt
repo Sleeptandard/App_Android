@@ -5,9 +5,11 @@ import kotlin.math.roundToInt
 
 internal data class V640BeatInterval(val time: Double, val millis: Double, val continuity: Int)
 
+internal fun v640QrsKernel(sampleRate: Double) = V640Dsp.firBandpass(sampleRate, 5.0, 25.0, 101)
+
 /** Causal QRS detector and ECG-derived respiration amplitude from iOS SwiftECGEngine. */
 internal class V640EcgEngine(private val sampleRate: Double = 250.0) {
-    private val qrsKernel = V640Dsp.firBandpass(sampleRate, 5.0, 25.0, 101)
+    private val qrsKernel = v640QrsKernel(sampleRate)
     private val envTaps = maxOf(3, (0.10 * sampleRate).roundToInt()) or 1
     private val qrsFilter = V640Fir(qrsKernel)
     private val energyFilter = V640Fir(DoubleArray(envTaps) { 1.0 / envTaps }, false)

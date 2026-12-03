@@ -57,7 +57,7 @@ class PotchDataLogger(context: Context, private val closedFileExporter: ((File) 
     }
     private val rawSessions = mutableMapOf<String, RawSession>()
     private val preferences = appContext.getSharedPreferences("potch_log_files", Context.MODE_PRIVATE)
-    private var workingDebugFile: File? = null
+    private val debugLog = PotchDebugLog(appContext)
     private var workingStabilityEpisodeFile: File? = null
     private var stabilityLogSession: AlarmLogSession? = null
     private val stabilityRows = linkedMapOf<String, String>()
@@ -66,11 +66,6 @@ class PotchDataLogger(context: Context, private val closedFileExporter: ((File) 
     val stabilityStartedAtMillis: Long? get() = stabilityLogSession?.startedAtMillis
 
     init {
-        preferences.getString("ble_file", null)?.let { name ->
-            workingDebugFile = File(logDirectory(), name).takeIf {
-                it.exists() && !PotchLogExporter.isClosed(appContext, name)
-            }
-        }
         val stabilityId = preferences.getString("stability_id", null)
         AlarmLogSessionStore(appContext).load().find { it.id == stabilityId }?.let {
             val file = alarmFile(it, "potch_stability_episode_log", "csv")
@@ -86,13 +81,7 @@ class PotchDataLogger(context: Context, private val closedFileExporter: ((File) 
         private set
 
     @Synchronized
-    fun startBleLogging() {
-        if (workingDebugFile != null) return
-        val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.getDefault()).format(Date())
-        workingDebugFile = uniqueTarget(logDirectory(), "potch_debug_log_$timestamp.txt")
-        workingDebugFile?.writeText("Potch BLE debug log started at $timestamp\n", Charsets.UTF_8)
-        check(preferences.edit().putString("ble_file", workingDebugFile!!.name).commit())
-    }
+    fun startBleLogging() = debugLog.start()
 
     private fun logDirectory() = File(appContext.filesDir, INTERNAL_LOG_DIR_NAME).apply { mkdirs() }
 
@@ -271,12 +260,7 @@ class PotchDataLogger(context: Context, private val closedFileExporter: ((File) 
     }
 
     @Synchronized
-    fun logDebug(tag: String, message: String, level: String = "D") {
-        if (workingDebugFile == null) return
-        val time = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.getDefault()).format(Date())
-        runCatching { workingDebugFile?.appendText("$time $level/$tag: $message\n", Charsets.UTF_8) }
-            .onFailure { Log.e("PotchDataLogger", "BLE debug log write failed", it) }
-    }
+    fun logDebug(tag: String, message: String, level: String = "D") = debugLog.log(tag, message, level)
 
     /**
      * 수신한 142-byte BLE 패킷을 앱 수신 시각과 함께 고정 길이 binary record로 기록한다.
@@ -291,11 +275,11 @@ class PotchDataLogger(context: Context, private val closedFileExporter: ((File) 
     fun logRawPacket(phoneTimeMillis: Long, rawPacket: ByteArray) {
         if (rawSessions.isEmpty()) return
         if (rawPacket.size != PACKET_SIZE_BYTES) {
-            workingDebugFile?.appendText(
-                "${phoneTime(phoneTimeMillis)} W/PotchDataLogger: " +
-                        "raw packet 크기 불일치: " +
-                        "expected=$PACKET_SIZE_BYTES actual=${rawPacket.size}\n",
-                Charsets.UTF_8
+            debugLog.log(
+                "PotchDataLogger",
+                "raw packet 크기 불일치: expected=$PACKET_SIZE_BYTES actual=${rawPacket.size}",
+                "W",
+                phoneTimeMillis
             )
             return
         }
@@ -567,18 +551,14 @@ class PotchDataLogger(context: Context, private val closedFileExporter: ((File) 
 
     @Synchronized
     fun stopBleAndSave(reason: String): String? {
-        logConnectionEvent("finished", reason)
-        val file = workingDebugFile
-        workingDebugFile = null
-        file?.let(::exportClosed)
-        check(preferences.edit().remove("ble_file").commit())
+        debugLog.finish(reason, ::exportClosed)
         return lastSavedFilePath
     }
 
     @Synchronized
     fun getWorkingLogPath(): String? =
         rawSessions.values.lastOrNull()?.outputs?.values?.lastOrNull()?.file?.absolutePath
-    fun getWorkingDebugLogPath(): String? = workingDebugFile?.absolutePath
+    fun getWorkingDebugLogPath(): String? = debugLog.path()
     fun getWorkingStabilityEpisodeLogPath(): String? =
         workingStabilityEpisodeFile?.absolutePath
 
@@ -627,7 +607,7 @@ class PotchDataLogger(context: Context, private val closedFileExporter: ((File) 
 
     companion object {
         private val alarmCsvFormats = listOf(PotchDpFeatureLog, PotchPreAicScoreLog)
-        private const val INTERNAL_LOG_DIR_NAME = "PotchLogs"
+        internal const val INTERNAL_LOG_DIR_NAME = "PotchLogs"
         private const val DOWNLOAD_SUBDIRECTORY = "PotchLogs"
         private const val UTF8_BOM = "\uFEFF"
         private const val PHONE_TIME_SIZE_BYTES = Long.SIZE_BYTES
@@ -709,7 +689,7 @@ class PotchDataLogger(context: Context, private val closedFileExporter: ((File) 
             }
         }
 
-        private fun uniqueTarget(directory: File, name: String): File {
+        internal fun uniqueTarget(directory: File, name: String): File {
             var candidate = File(directory, name)
             if (!candidate.exists()) return candidate
             val base = name.substringBeforeLast('.', name)

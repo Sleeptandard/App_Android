@@ -20,12 +20,17 @@ internal class V640PpgEngine(private val psdInterval: Int) {
         V640SosStage(1.0, -2.0, 1.0, -1.9642886136014506, 0.9651579277416682,
             -0.9198408436764657, 0.9198408436764657)
     )
-    private val hrStages = listOf(
-        V640SosStage(0.004446527860461536, 0.008893055720923072, 0.004446527860461536,
-            -1.8306989740174762, 0.852155944883413, 0.824473432602449, -0.7019225442805312),
-        V640SosStage(1.0, -2.0, 1.0, -1.9615766832592911, 0.9628482189218145,
-            -0.8289199604629105, 0.8289199604629105)
-    )
+    companion object {
+        private val hrStages = listOf(
+            V640SosStage(0.004446527860461536, 0.008893055720923072, 0.004446527860461536,
+                -1.8306989740174762, 0.852155944883413, 0.824473432602449, -0.7019225442805312),
+            V640SosStage(1.0, -2.0, 1.0, -1.9615766832592911, 0.9628482189218145,
+                -0.8289199604629105, 0.8289199604629105)
+        )
+
+        fun filterHeartWave(samples: DoubleArray, mean: Double): DoubleArray =
+            V640Sos.zeroPhase(hrStages, DoubleArray(samples.size) { samples[it] - mean })
+    }
     private val pwadFilter = V640Sos(pwadStages, true)
     private val acTimes = ArrayDeque<Double>()
     private val acValues = ArrayDeque<Double>()
@@ -179,7 +184,7 @@ internal class V640PpgEngine(private val psdInterval: Int) {
         ) {
             return selectPolarity(null, null)
         }
-        val wave = V640Sos.zeroPhase(hrStages, DoubleArray(n) { x[it] - mean })
+        val wave = filterHeartWave(x, mean)
         val amp = V640Dsp.percentile(wave.asList(), 95.0) - V640Dsp.percentile(wave.asList(), 5.0)
         if (amp < 10.0 || V640Dsp.percentile((1 until n).map { abs(wave[it] - wave[it - 1]) }, 99.0) / amp > 1.50) {
             return selectPolarity(null, null)

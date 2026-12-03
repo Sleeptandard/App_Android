@@ -1,0 +1,23 @@
+Command: adb shell dumpsys activity exit-info com.leejang.sleeptandard
+Device: Samsung SM-G973N, Sleeptandard 1.2.2 (versionCode 16)
+Device time zone: UTC+09:00
+
+ACTIVITY MANAGER PROCESS EXIT INFO (dumpsys activity exit-info)
+  package: com.leejang.sleeptandard
+        ApplicationExitInfo #1:
+          timestamp=2026-12-02 02:26:15.887
+          pid=32243
+          realUid=11329
+          packageUid=11329
+          definingUid=11329
+          user=0
+          process=com.leejang.sleeptandard
+          reason=2 (SIGNALED)
+          subreason=3 (TOO MANY EMPTY PROCS)
+          status=9
+          importance=125
+          pss=172MB
+          rss=176MB
+          description=null
+          state=empty
+          trace=null

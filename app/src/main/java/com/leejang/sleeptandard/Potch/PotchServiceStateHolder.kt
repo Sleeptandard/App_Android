@@ -7,6 +7,20 @@ object PotchServiceStateHolder {
     private val _bleState = MutableStateFlow(PotchBleState())
     val bleState: StateFlow<PotchBleState> = _bleState
 
+    private val _connectedRssiDbm = MutableStateFlow<Int?>(null)
+    internal val connectedRssiDbm: StateFlow<Int?> = _connectedRssiDbm
+
+    internal fun updateConnectedRssi(rssiDbm: Int?) {
+        _connectedRssiDbm.value = rssiDbm
+    }
+
+    private val _linkSignalVisible = MutableStateFlow(false)
+    internal val linkSignalVisible: StateFlow<Boolean> = _linkSignalVisible
+
+    internal fun setLinkSignalVisible(visible: Boolean) {
+        _linkSignalVisible.value = visible
+    }
+
     private val _processorState = MutableStateFlow(DataProcessorState())
     val processorState: StateFlow<DataProcessorState> = _processorState
 

@@ -356,7 +356,8 @@ data class DataProcessorState(
     val stabilityState: StabilityState = StabilityState(),
     val latestV640Ecg: PotchV640Packet.Electrical? = null,
     val v640Frame: V640DpFrame? = null,
-    val v640Waveforms: V640Waveforms = V640Waveforms()
+    val v640Waveforms: V640Waveforms = V640Waveforms(),
+    val v640LiveWaveforms: V640LiveWaveforms = V640LiveWaveforms()
 )
 class PotchDataProcessor(
     private val dataLogger: PotchDataLogger? = null,
@@ -457,6 +458,7 @@ class PotchDataProcessor(
     val state: StateFlow<DataProcessorState> = _state
     private val v640Assembler = V640ChunkAssembler()
     private val v640Processor = V640DataProcessor()
+    private val v640LiveWaveforms = V640LiveWaveformBuffer()
     private var v640Hardware = false
     private var v640StartMillis: Long? = null
     private var v640LastOptical: PotchV640Packet.Optical? = null
@@ -593,6 +595,7 @@ class PotchDataProcessor(
     @Synchronized
     fun reset(keepHardware: Boolean = false) {
         resetV640Stream()
+        v640LiveWaveforms.reset()
         if (!keepHardware) v640Hardware = false
         v640LastOptical = null
         burstPackets.clear()
@@ -629,6 +632,12 @@ class PotchDataProcessor(
     @Synchronized
     internal fun setV640Hardware() {
         v640Hardware = true
+    }
+
+    @Synchronized
+    internal fun clearV640LiveWaveforms() {
+        v640LiveWaveforms.reset()
+        _state.update { it.copy(v640LiveWaveforms = V640LiveWaveforms()) }
     }
 
     private fun processV640Packet(data: ByteArray, size: Int, receivedAtMillis: Long) {
@@ -673,6 +682,7 @@ class PotchDataProcessor(
             val uptime = elapsedRealtime()
             val start = v640StartMillis ?: uptime.also { v640StartMillis = it }
             val gap = v640Assembler.append(packet, (uptime - start) / 1000.0)
+            v640LiveWaveforms.append(packet, uptime)
             if (gap != null) {
                 val stream = if (packet is PotchV640Packet.Electrical) "ECG" else "PPG/IMU"
                 registerPacketError("SEQUENCE", "V640 $stream seq drop: expected=${gap.expected} actual=${packet.sequence}", packet.sequence)
@@ -683,6 +693,8 @@ class PotchDataProcessor(
                     )
                 }
             }
+        } else {
+            v640LiveWaveforms.append(packet, elapsedRealtime())
         }
 
         _state.update {
@@ -728,8 +740,15 @@ class PotchDataProcessor(
 
     @Synchronized
     internal fun processV640Tick() {
-        if (v640StartMillis == null) return
-        val chunk = v640Assembler.drain() ?: return
+        if (!v640Hardware) return
+        val uptime = elapsedRealtime()
+        val chunk = if (v640StartMillis != null) v640Assembler.drain() else null
+        if (chunk == null) {
+            v640LiveWaveforms.snapshot(uptime, _state.value.v640Waveforms)?.let { waveforms ->
+                _state.update { it.copy(v640LiveWaveforms = waveforms) }
+            }
+            return
+        }
         val frame = v640Processor.step(chunk)
         val continuity = v640Processor.ecg.continuity
         val continuityChanged = continuity != v640EcgContinuity
@@ -836,6 +855,8 @@ class PotchDataProcessor(
                 counters.crcErrorCount, counters.missingSequenceErrors, counters.estimatedLostPacketCount
             )
         ) ?: StabilityState()
+        val electricalWaveforms = v640Processor.waveforms()
+        val liveWaveforms = v640LiveWaveforms.snapshot(uptime, electricalWaveforms)
         _state.update {
             it.copy(
                 lastParsedData = sensor,
@@ -847,7 +868,8 @@ class PotchDataProcessor(
                 parsedSuperFrameCount = it.parsedSuperFrameCount + 1,
                 lastGreenMax = chunk.green.maxOrNull() ?: 0.0,
                 v640Frame = frame,
-                v640Waveforms = v640Processor.waveforms(),
+                v640Waveforms = electricalWaveforms,
+                v640LiveWaveforms = liveWaveforms ?: it.v640LiveWaveforms,
                 arousalState = arousal,
                 stabilityState = stability,
                 lastLog = "V640 DP frame @ ${frame.elapsedS}s"

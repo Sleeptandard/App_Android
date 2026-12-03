@@ -47,6 +47,17 @@ data class AlarmLogSession(
 }
 
 object AlarmLogSessionPolicy {
+    internal fun canRecover(
+        session: AlarmLogSession,
+        now: Long,
+        scheduledTarget: Long?,
+        ringing: Boolean
+    ): Boolean = session.recordsRaw(now) && when (session.phase) {
+        AlarmLogPhase.SCHEDULED -> session.targetTimeMillis == scheduledTarget && now < session.targetTimeMillis
+        AlarmLogPhase.RINGING -> ringing
+        else -> false
+    }
+
     fun schedule(
         sessions: List<AlarmLogSession>, alarmId: Int, target: Long, now: Long, newId: String,
         connected: Boolean = false

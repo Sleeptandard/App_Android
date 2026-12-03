@@ -22,6 +22,7 @@ import com.leejang.sleeptandard.AlarmRingActivity
 import com.leejang.sleeptandard.Potch.PotchDataLogger
 import com.leejang.sleeptandard.Potch.AlarmLogSessionStore
 import com.leejang.sleeptandard.Prefs.AlarmPreferences
+import com.leejang.sleeptandard.Potch.PotchSleepRecovery
 import com.leejang.sleeptandard.R
 import java.io.File
 import java.text.SimpleDateFormat
@@ -180,6 +181,7 @@ class AlarmReceiver : BroadcastReceiver() {
         // Whether this is the target-time fallback or an early Potch trigger,
         // make both exact-alarm reservations disappear before ringing.
         AlarmScheduler(context).completeTriggeredAlarm(alarmId, targetTimeMillis)
+        PotchSleepRecovery.syncObservation(context)
 
         // 1) 소리/진동 시작 (Activity가 안 떠도 최소한 울리게)
         AlarmPlayer.start(context, ringtoneUriString, vibrationEnabled, volume)

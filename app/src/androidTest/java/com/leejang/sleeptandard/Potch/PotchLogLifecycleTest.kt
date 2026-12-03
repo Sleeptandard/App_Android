@@ -1,6 +1,7 @@
 package com.leejang.sleeptandard.Potch
 
 import android.app.ActivityManager
+import android.app.ApplicationExitInfo
 import android.app.Notification
 import android.app.NotificationManager
 import android.content.Context
@@ -114,6 +115,68 @@ class PotchLogLifecycleTest {
         restored.startBleLogging()
         assertEquals(path, restored.getWorkingDebugLogPath())
         assertTrue(exported.isEmpty())
+    }
+
+    @Test fun processExitIsWrittenOnceToThePreviousDebugLogBeforeResuming() {
+        val original = logger()
+        original.startBleLogging()
+        val file = File(requireNotNull(original.getWorkingDebugLogPath()))
+        val previousPid = 5123
+        val startedAt = 10_000L
+        assertTrue(context.getSharedPreferences("potch_log_files", Context.MODE_PRIVATE).edit()
+            .putString("ble_owner", "previous-process")
+            .putInt("ble_owner_pid", previousPid)
+            .putLong("ble_owner_since", startedAt)
+            .putString("ble_owner_session", session.id)
+            .commit())
+
+        var exitLookups = 0
+        val recovery = PotchDebugLog(context) { _, pid, since ->
+            assertEquals(previousPid, pid)
+            assertEquals(startedAt, since)
+            exitLookups++
+            PotchDebugLog.ProcessExit(12_000L, 2, 9, 125, "system exit\ndescription")
+        }
+        recovery.recoverPreviousExit()
+        recovery.recoverPreviousExit()
+        recovery.start()
+        val resumed = logger()
+        assertEquals(file.absolutePath, resumed.getWorkingDebugLogPath())
+        resumed.stopBleAndSave("test normal shutdown")
+        recovery.recoverPreviousExit()
+
+        val lines = file.readLines()
+        val exit = lines.single { "event=process_exit " in it }
+        assertEquals(1, exitLookups)
+        assertTrue("previousPid=$previousPid session=${session.id}" in exit)
+        assertTrue("exitAtMillis=12000 reason=2 status=9 importance=125 reasonName=SIGNALED" in exit)
+        assertTrue("description=system exit description" in exit)
+        assertTrue(lines.indexOf(exit) < lines.indexOfFirst { "resumedLog=true" in it })
+        assertTrue("message=test normal shutdown" in lines.last())
+        assertEquals(setOf(file.name), exported)
+        assertNull(resumed.getWorkingDebugLogPath())
+    }
+
+    @Test fun onlyAUserStopOfThePreviousSleepOwnerBlocksAutomaticRecovery() {
+        val original = logger()
+        original.startBleLogging()
+        val prefs = context.getSharedPreferences("potch_log_files", Context.MODE_PRIVATE)
+        assertTrue(prefs.edit()
+            .putString("ble_owner", "previous-process")
+            .putInt("ble_owner_pid", 5123)
+            .putLong("ble_owner_since", 10_000L)
+            .putString("ble_owner_session", session.id)
+            .commit())
+        var reason = ApplicationExitInfo.REASON_USER_REQUESTED
+        val recovery = PotchDebugLog(context) { _, pid, since ->
+            assertEquals(5123, pid)
+            assertEquals(10_000L, since)
+            PotchDebugLog.ProcessExit(12_000L, reason, 9, 125, null)
+        }
+        assertFalse(recovery.previousOwnerWasStoppedByUser("different-sleep"))
+        assertTrue(recovery.previousOwnerWasStoppedByUser(session.id))
+        reason = ApplicationExitInfo.REASON_SIGNALED
+        assertFalse(recovery.previousOwnerWasStoppedByUser(session.id))
     }
 
     @Test fun sessionMetadataAndStabilityIdentitySurviveRecreation() {
@@ -230,6 +293,9 @@ class PotchLogLifecycleTest {
             }
             await("Scheduled alarm service should post a foreground notification") { notification() != null }
             assertTrue(notification()?.actions.isNullOrEmpty())
+            await("Scheduled alarm service should open its debug log") { PotchDebugLog(app).path() != null }
+            val debugFile = File(requireNotNull(PotchDebugLog(app).path()))
+            val sessionId = store.load().single().id
             instrumentation.runOnMainSync {
                 PotchBleForegroundService.requestStopAlarmMonitoring(app, target)
                 alarmPrefs.clearAlarm()
@@ -246,6 +312,9 @@ class PotchLogLifecycleTest {
             await("Saving should remove the notification and close the recording") {
                 notification() == null && store.load().isEmpty() && !serviceIsRunning()
             }
+            val serviceEvents = debugFile.readLines().filter { "session=$sessionId " in it }
+            assertTrue(serviceEvents.any { "event=foreground_started " in it })
+            assertTrue(serviceEvents.any { "event=service_stop_requested " in it })
 
             save.send()
             instrumentation.runOnMainSync { PotchBleForegroundService.requestSyncAlarmLogging(app) }

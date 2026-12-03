@@ -8,11 +8,14 @@ internal data class V640BreathInterval(
     val start: Double, val end: Double, val seconds: Double, val continuity: Int, val quality: Double
 )
 
+internal fun v640RespirationKernel(sampleRate: Int) =
+    V640Dsp.firBandpass(sampleRate.toDouble(), 0.08, 0.45, 12 * sampleRate + 1)
+
 /** iOS SwiftRespEngine: 10 Hz impedance/EDR spectra and continuity-aware impedance breath intervals. */
 internal class V640RespEngine(private val psdInterval: Int) {
     private data class Estimate(val bpm: Double, val quality: Double, val intervals: List<V640BreathInterval>)
 
-    private val kernel = V640Dsp.firBandpass(10.0, 0.08, 0.45, 121)
+    private val kernel = v640RespirationKernel(V640Waveforms.RESPIRATION_RATE_HZ)
     private val impedanceFilter = V640Fir(kernel)
     private val edrFilter = V640Fir(kernel)
     private val hann = V640Dsp.hanning(600)

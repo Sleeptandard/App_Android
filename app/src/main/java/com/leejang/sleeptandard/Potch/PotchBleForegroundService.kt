@@ -12,6 +12,7 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
@@ -35,6 +36,9 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import androidx.core.content.edit
@@ -105,6 +109,9 @@ class PotchBleForegroundService : Service() {
             "com.leejang.sleeptandard.Potch.ACTION_START_ALARM_MONITORING"
         private const val ACTION_START_ALARM_RECORDING =
             "com.leejang.sleeptandard.Potch.ACTION_START_ALARM_RECORDING"
+        private const val ACTION_COMPANION_RECOVERY =
+            "com.leejang.sleeptandard.Potch.ACTION_COMPANION_RECOVERY"
+        private const val EXTRA_RECOVERY_REVISION = "extra_recovery_revision"
 
         private var activeService: PotchBleForegroundService? = null
 
@@ -115,7 +122,42 @@ class PotchBleForegroundService : Service() {
         fun requestSyncAlarmLogging(context: Context) {
             val service = activeService?.takeUnless { it.isStoppingService }
             if (service != null) service.refreshSensing()
-            else finishClosedFiles(context)
+            else {
+                PotchSleepRecovery.syncObservation(context)
+                finishClosedFiles(context)
+            }
+        }
+
+        internal fun requestCompanionRecovery(context: Context, address: String) {
+            val registered = PotchSleepRecovery.registeredAddress(context)
+            if (!address.equals(registered, true) || !PotchCompanionDevice.isAssociated(context, address)) return
+            val session = PotchSleepRecovery.currentSession(context)
+            if (session == null || !PotchSleepRecovery.allowsAutomaticRecovery(context, session)) {
+                PotchCompanionDevice.observe(context, null)
+                return
+            }
+            if (!PotchSleepRecovery.hasBluetoothPermissions(context) ||
+                !PotchSleepRecovery.hasNotificationPermission(context)
+            ) return
+            val service = activeService
+            if (service != null) {
+                service.resumeSleepConnection(session, "companion_presence", address)
+                return
+            }
+            val intent = Intent(context, PotchBleForegroundService::class.java).apply {
+                action = ACTION_COMPANION_RECOVERY
+                putExtra(PotchPostAlarmStopReceiver.EXTRA_LOG_SESSION_ID, session.id)
+                putExtra(EXTRA_RECOVERY_REVISION, session.revision)
+                putExtra(EXTRA_DEVICE_ADDRESS, address)
+            }
+            try {
+                ContextCompat.startForegroundService(context, intent)
+            } catch (error: IllegalStateException) {
+                PotchDebugLog(context).log(TAG, "event=companion_recovery_deferred session=${session.id}", "W")
+                Log.w(TAG, "Android deferred companion recovery for session ${session.id}", error)
+            } catch (error: SecurityException) {
+                Log.w(TAG, "Companion recovery permissions changed before service start", error)
+            }
         }
 
         fun requestStartAlarmRecording(context: Context, session: AlarmLogSession) {
@@ -155,6 +197,9 @@ class PotchBleForegroundService : Service() {
         fun requestCancelDeviceDiscovery() {
             activeService?.takeUnless { it.isStoppingService }?.cancelDeviceDiscovery()
         }
+
+        internal fun pauseDiscoveryForApproval(address: String): Boolean =
+            activeService?.takeUnless { it.isStoppingService }?.bleManager?.pauseDiscoveryForApproval(address) == true
 
         fun requestUnpair(address: String) {
             if (PotchServiceStateHolder.unpairState.value == PotchUnpairState.IN_PROGRESS) return
@@ -198,6 +243,8 @@ class PotchBleForegroundService : Service() {
          * 같은 ID로 notify를 호출하면 기존 알림 내용이 갱신된다.
          */
         private const val NOTIFICATION_ID = 3001
+        private const val RSSI_POLL_INTERVAL_MS = 1_500L
+        private const val SLEEP_DIAGNOSTICS_INTERVAL_MS = 20_000L
 
         /**
          * 로그 확인용 태그
@@ -250,6 +297,11 @@ class PotchBleForegroundService : Service() {
      */
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val alarmPrefs by lazy { AlarmPreferences(this) }
+    private val debugLog by lazy { PotchDebugLog(this) }
+    private val serviceInstance = UUID.randomUUID().toString()
+    private var startAction: String? = null
+    private var diagnosticSessionId: String? = null
+    private var stopRequested = false
 
     /**
      * Potch 수신 데이터를 CSV 파일로 저장하는 객체.
@@ -279,6 +331,8 @@ class PotchBleForegroundService : Service() {
     private var additionalSensing: AlarmLogSession? = null
     private var additionalDeadline: Job? = null
     private var trackedAlarmSessionId: String? = null
+    private var lastRecoveryScanWait: Long? = null
+    private var recoveryScan: Job? = null
     private var registerDeviceWhenReady = false
     private var hasTriggeredCurrentAlarm = false
 
@@ -308,6 +362,7 @@ class PotchBleForegroundService : Service() {
         val store = AlarmLogSessionStore(this)
         val previousTails = store.load().filter { it.isAdditionalSensing }
         previousTails.forEach { store.finishAdditional(it.id, it.revision, immediate = true) }
+        PotchSleepRecovery.syncObservation(this)
         finishClosedFiles(this)
 
     }
@@ -320,7 +375,7 @@ class PotchBleForegroundService : Service() {
      * - null: Android가 START_STICKY Service를 복구한 상황일 수 있음
      */
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-
+        startAction = intent?.action
 
         Log.i(
             TAG,
@@ -331,6 +386,16 @@ class PotchBleForegroundService : Service() {
         when (intent?.action) {
             ACTION_START_ALARM_RECORDING ->
                 startAlarmRecording(intent.getStringExtra(PotchPostAlarmStopReceiver.EXTRA_LOG_SESSION_ID))
+            ACTION_COMPANION_RECOVERY -> {
+                val address = intent.getStringExtra(EXTRA_DEVICE_ADDRESS)
+                val session = PotchSleepRecovery.currentSession(this)
+                if (address != null && session != null &&
+                    session.id == intent.getStringExtra(PotchPostAlarmStopReceiver.EXTRA_LOG_SESSION_ID) &&
+                    session.revision == intent.getLongExtra(EXTRA_RECOVERY_REVISION, -1L)
+                ) {
+                    resumeSleepConnection(session, "companion_presence", address)
+                }
+            }
             ACTION_UPDATE_MICRO_BPF -> {
                 val low = intent.getDoubleExtra(EXTRA_MICRO_LOW_CUT, 0.5)
                 val high = intent.getDoubleExtra(EXTRA_MICRO_HIGH_CUT, 5.0)
@@ -386,6 +451,7 @@ class PotchBleForegroundService : Service() {
             }
             ACTION_START -> {
                 isStoppingService = false
+                PotchSleepRecovery.allowManualRecovery(this)
 
                 Log.i(TAG, "ACTION_START received")
                 dataLogger?.logDebug(TAG, "ACTION_START received", "I")
@@ -400,6 +466,7 @@ class PotchBleForegroundService : Service() {
             ACTION_START_HOME_CONNECTION -> {
                 if (bleManager?.hasConnectionAttempt == true) return START_STICKY
                 isStoppingService = false
+                PotchSleepRecovery.allowManualRecovery(this)
                 registerDeviceWhenReady = false
                 markSessionRunning(true)
                 startPotchReceiving(useRegisteredDevice = true)
@@ -454,7 +521,10 @@ class PotchBleForegroundService : Service() {
                  * 이때 SharedPreferences에 session_running=true가 남아 있으면
                  * "이전에는 수신 중이었다"고 보고 다시 Potch 수신을 시작한다.
                  */
-                if (isSessionRunning()) {
+                val session = PotchSleepRecovery.currentSession(this)
+                if (session != null) {
+                    resumeSleepConnection(session, "START_STICKY")
+                } else if (isSessionRunning() && !hasAlarmRecording()) {
                     val hasRegisteredDevice = !getRegisteredPotchAddress().isNullOrBlank()
                     startPotchReceiving(
                         useRegisteredDevice = hasRegisteredDevice,
@@ -526,6 +596,7 @@ class PotchBleForegroundService : Service() {
             context = applicationContext,
             dataProcessor = processor,
             dataLogger = logger,
+            onConnectedRssi = PotchServiceStateHolder::updateConnectedRssi,
             mayReconnect = { additionalSensing == null },
             onConnectionSessionEnded = {
                 val tail = additionalSensing
@@ -562,6 +633,53 @@ class PotchBleForegroundService : Service() {
                 alarmPrefs.observeAlarmSet(),
                 ::desiredV640SensorMode
             ).collect(manager::setV640SensorMode)
+        }
+        serviceScope.launch {
+            val alarmRecording = PotchServiceStateHolder.sensingState.map { it.hasAlarmRecording }
+                .distinctUntilChanged()
+            combine(
+                PotchServiceStateHolder.linkSignalVisible,
+                manager.state.map { it.isNotificationReady }.distinctUntilChanged(),
+                alarmRecording
+            ) { visible, ready, recording ->
+                when {
+                    !ready -> null
+                    visible -> RSSI_POLL_INTERVAL_MS
+                    recording -> SLEEP_DIAGNOSTICS_INTERVAL_MS
+                    else -> null
+                }
+            }
+                .distinctUntilChanged()
+                .collectLatest { interval ->
+                    if (interval == null) return@collectLatest
+                    try {
+                        while (isActive) {
+                            manager.readConnectedRssi()
+                            delay(interval)
+                        }
+                    } finally {
+                        manager.clearConnectedRssi()
+                    }
+                }
+        }
+        serviceScope.launch {
+            PotchServiceStateHolder.sensingState.map { it.hasAlarmRecording }.distinctUntilChanged()
+                .collectLatest { recording ->
+                    if (!recording) return@collectLatest
+                    while (isActive) {
+                        delay(SLEEP_DIAGNOSTICS_INTERVAL_MS)
+                        if (isStoppingService) continue
+                        val ble = manager.state.value
+                        val packets = processor.state.value
+                        debugLog.associateSession(diagnosticSessionId)
+                        logServiceEvent("sleep_heartbeat", "connected=${ble.isConnected} " +
+                            "ready=${ble.isNotificationReady} reconnecting=${ble.isReconnecting} " +
+                            "mode=${ble.v640SensorMode} ${manager.linkDiagnostics()} " +
+                            "validPackets=${packets.validMiniPackets} crcErrors=${packets.crcErrorCount} " +
+                            "sequenceErrors=${packets.missingSequenceErrors} estimatedLostPackets=${packets.estimatedLostPacketCount}")
+                        checkForLongReconnectWait(manager)
+                    }
+                }
         }
 
         Log.i(TAG, "Potch objects initialized")
@@ -765,6 +883,7 @@ class PotchBleForegroundService : Service() {
      * - 저장 완료 후 foreground 알림을 내리고 Service를 종료한다.
      */
     private fun stopPotchReceivingAndSave() {
+        recordStopRequest("sensing_ended")
         isStoppingService = true
         markSessionRunning(false)
         bleManager?.stopReconnectOnly()
@@ -792,11 +911,61 @@ class PotchBleForegroundService : Service() {
             it.id == id && it.phase == AlarmLogPhase.SCHEDULED
         } ?: return
         refreshSensing()
-        if (bleManager?.hasConnectionAttempt == true || bleManager?.state?.value?.isScanning == true) return
+        if (bleManager?.hasConnectionAttempt == true || bleManager?.state?.value?.isScanning == true ||
+            bleManager?.isWaitingForCompanionApproval == true
+        ) return
         if (getRegisteredPotchAddress().isNullOrBlank()) return
         Log.i(TAG, "Starting Potch sensing for session ${session.id}")
         markSessionRunning(true)
         startPotchReceiving(useRegisteredDevice = true, autoConnectRegisteredDevice = true)
+        // This action comes from a new user reservation. Promotion has transferred log ownership.
+        if (bleManager?.hasConnectionAttempt == true) {
+            PotchSleepRecovery.allowManualRecovery(this)
+            PotchSleepRecovery.syncObservation(this)
+        }
+    }
+
+    private fun resumeSleepConnection(expected: AlarmLogSession, source: String, nearbyAddress: String? = null) {
+        if (isStoppingService) return
+        val session = PotchSleepRecovery.currentSession(this) ?: return
+        if (session.id != expected.id || session.revision != expected.revision) return
+        if (!PotchSleepRecovery.allowsAutomaticRecovery(this, session)) return
+        val address = getRegisteredPotchAddress()?.takeIf { it.isNotBlank() } ?: return
+        if (nearbyAddress != null && (!address.equals(nearbyAddress, true) ||
+                !PotchCompanionDevice.isAssociated(this, address))
+        ) return
+        val manager = bleManager
+        if (manager?.hasConnectionAttempt == true) {
+            if (nearbyAddress != null && manager.retryRegisteredGattAfterPresence(address)) {
+                lastRecoveryScanWait = manager.reconnectWaitStartedAt
+                logServiceEvent("sleep_connection_recovery", "source=$source action=reregister")
+            }
+            return
+        }
+        if (manager?.state?.value?.isScanning == true || manager?.isWaitingForCompanionApproval == true) return
+        if (!hasRequiredPermissions()) return
+        markSessionRunning(true)
+        startPotchReceiving(useRegisteredDevice = true, autoConnectRegisteredDevice = true)
+        logServiceEvent("sleep_connection_recovery", "source=$source")
+    }
+
+    private fun checkForLongReconnectWait(manager: PotchBleManager) {
+        val waitStart = manager.reconnectWaitStartedAt ?: return
+        if (waitStart == lastRecoveryScanWait ||
+            SystemClock.elapsedRealtime() - waitStart < PotchBleManager.COMPANION_RECONNECT_WAIT_MS
+        ) return
+        val session = PotchSleepRecovery.currentSession(this) ?: return
+        val address = getRegisteredPotchAddress() ?: return
+        if (!PotchCompanionDevice.isAssociated(this, address) ||
+            !PotchSleepRecovery.allowsAutomaticRecovery(this, session)
+        ) return
+        lastRecoveryScanWait = waitStart
+        recoveryScan?.cancel()
+        recoveryScan = serviceScope.launch {
+            if (manager.confirmRegisteredAdvertisement(address) && manager.reconnectWaitStartedAt == waitStart) {
+                resumeSleepConnection(session, "recovery_scan", address)
+            }
+        }
     }
 
     private fun hasAlarmRecording(): Boolean =
@@ -845,6 +1014,7 @@ class PotchBleForegroundService : Service() {
         val shouldEnd = !hasRecording && sessions.any { it.phase == AlarmLogPhase.CLOSED }
         PotchServiceStateHolder.setSensingState(hasRecording, tail != null)
         if (shouldEnd) {
+            recordStopRequest("sensing_ended")
             isStoppingService = true
             markSessionRunning(false)
         }
@@ -871,7 +1041,15 @@ class PotchBleForegroundService : Service() {
     private fun syncAlarmLogging() {
         val store = AlarmLogSessionStore(this)
         val sessions = store.load()
+        PotchSleepRecovery.syncObservation(this)
+        if (sessions.none { it.phase == AlarmLogPhase.SCHEDULED || it.phase == AlarmLogPhase.RINGING }) {
+            recoveryScan?.cancel()
+        }
         val recordingId = sessions.lastOrNull { it.phase != AlarmLogPhase.CLOSED }?.id
+        if (recordingId != null) {
+            diagnosticSessionId = recordingId
+            debugLog.associateSession(recordingId)
+        }
         PotchServiceStateHolder.setSensingState(recordingId != null, additionalSensing != null)
         val logger = dataLogger
         if (logger == null) {
@@ -901,6 +1079,7 @@ class PotchBleForegroundService : Service() {
     }
 
     private fun promoteToForeground(text: String) {
+        val wasForeground = isForeground
         val notification = buildNotification(text)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val hasBluetoothPermission = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
@@ -911,6 +1090,26 @@ class PotchBleForegroundService : Service() {
             startForeground(NOTIFICATION_ID, notification, type)
         } else startForeground(NOTIFICATION_ID, notification)
         isForeground = true
+        stopRequested = false
+        debugLog.start()
+        diagnosticSessionId = AlarmLogSessionStore(this).load().lastOrNull { it.phase != AlarmLogPhase.CLOSED }?.id
+        debugLog.associateSession(diagnosticSessionId)
+        logServiceEvent(
+            if (wasForeground) "foreground_updated" else "foreground_started",
+            "action=${startAction ?: "START_STICKY"} sessionRunning=${isSessionRunning()} notification=$text"
+        )
+    }
+
+    private fun logServiceEvent(event: String, detail: String) {
+        debugLog.log(TAG, "event=$event pid=${Process.myPid()} service=$serviceInstance " +
+            "session=${diagnosticSessionId ?: "-"} $detail")
+    }
+
+    private fun recordStopRequest(reason: String) {
+        if (stopRequested) return
+        stopRequested = true
+        logServiceEvent("service_stop_requested", "reason=$reason foreground=$isForeground " +
+            (bleManager?.linkDiagnostics() ?: ""))
     }
 
     private fun stopServiceIfIdle() {
@@ -918,6 +1117,7 @@ class PotchBleForegroundService : Service() {
     }
 
     private fun stopWithoutNotification() {
+        recordStopRequest("stop_self")
         isStoppingService = true
         isForeground = false
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -934,6 +1134,10 @@ class PotchBleForegroundService : Service() {
      * 정상 종료뿐만 아니라 시스템에 의해 Service가 종료될 때도 호출될 수 있다.
      */
     override fun onDestroy() {
+        logServiceEvent(
+            "service_destroyed",
+            "stopRequested=$stopRequested foreground=$isForeground sessionRunning=${isSessionRunning()}"
+        )
         isStoppingService = true
         serviceScope.cancel()
         additionalSensing?.let {
@@ -960,6 +1164,11 @@ class PotchBleForegroundService : Service() {
         // BLE 스캔/연결/GATT 자원 정리
         bleManager?.close()
         dataLogger?.closeHandlesForRecovery()
+        if (stopRequested && !isSessionRunning() && !hasAlarmRecording()) {
+            runCatching {
+                debugLog.finish("Potch foreground service stopped") { PotchLogExporter.enqueue(this, it.name) }
+            }.onFailure { Log.w(TAG, "Unable to finish Potch debug log", it) }
+        }
 
         super.onDestroy()
     }
@@ -1083,32 +1292,8 @@ class PotchBleForegroundService : Service() {
      * 런타임에서 사용자가 허용해야 실제로 granted 상태가 된다.
      */
     private fun hasRequiredPermissions(): Boolean {
-        val hasBluetoothPermissions =
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                ContextCompat.checkSelfPermission(
-                    this,
-                    Manifest.permission.BLUETOOTH_SCAN
-                ) == PackageManager.PERMISSION_GRANTED &&
-                        ContextCompat.checkSelfPermission(
-                            this,
-                            Manifest.permission.BLUETOOTH_CONNECT
-                        ) == PackageManager.PERMISSION_GRANTED
-            } else {
-                ContextCompat.checkSelfPermission(
-                    this,
-                    Manifest.permission.ACCESS_FINE_LOCATION
-                ) == PackageManager.PERMISSION_GRANTED
-            }
-
-        val hasNotificationPermission =
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                ContextCompat.checkSelfPermission(
-                    this,
-                    Manifest.permission.POST_NOTIFICATIONS
-                ) == PackageManager.PERMISSION_GRANTED
-            } else {
-                true
-            }
+        val hasBluetoothPermissions = PotchSleepRecovery.hasBluetoothPermissions(this)
+        val hasNotificationPermission = PotchSleepRecovery.hasNotificationPermission(this)
 
         Log.d(
             TAG,
@@ -1134,17 +1319,19 @@ class PotchBleForegroundService : Service() {
             .edit { remove("stability_session_id") }
     }
 
-    private fun getRegisteredPotchAddress(): String? {
-        return getSharedPreferences("potch_service", MODE_PRIVATE)
-            .getString("registered_potch_address", null)
-    }
+    private fun getRegisteredPotchAddress(): String? = PotchSleepRecovery.registeredAddress(this)
 
     private fun saveRegisteredPotch(address: String, name: String?) {
+        val previous = getRegisteredPotchAddress()
         getSharedPreferences("potch_service", MODE_PRIVATE)
-            .edit {
+            .edit(commit = true) {
                 putString("registered_potch_address", address)
                 putString("registered_potch_name", name)
             }
+        if (previous != null && !previous.equals(address, true)) {
+            PotchCompanionDevice.removeAssociation(this, previous)
+        }
+        PotchSleepRecovery.syncObservation(this)
         dataLogger?.logConnectionEvent(
             event = "device_registered",
             message = "Registered Potch name=${name ?: "Potch"}, address=$address"
@@ -1152,11 +1339,13 @@ class PotchBleForegroundService : Service() {
     }
 
     private fun clearRegisteredPotch() {
+        val previous = getRegisteredPotchAddress()
         getSharedPreferences("potch_service", MODE_PRIVATE)
             .edit(commit = true) {
                 remove("registered_potch_address")
                 remove("registered_potch_name")
             }
+        previous?.let { PotchCompanionDevice.removeAssociation(this, it) }
     }
 
     /**
@@ -1209,7 +1398,10 @@ class PotchBleForegroundService : Service() {
                 "Ignoring stale Potch alarm monitor request: target=$targetTimeMillis",
                 "W"
             )
-            if (!isSessionRunning() && !isAlarmMonitoringActive()) stopSelf()
+            if (!isSessionRunning() && !isAlarmMonitoringActive()) {
+                recordStopRequest("stale_alarm_monitor_request")
+                stopSelf()
+            }
             return
         }
 
@@ -1234,6 +1426,7 @@ class PotchBleForegroundService : Service() {
         if (isForeground) updateNotification("Potch 각성점수 모니터링 중")
         else promoteToForeground("Potch 각성점수 모니터링 중")
         PotchServiceStateHolder.setSensingState(hasAlarmRecording(), additionalSensing != null)
+        PotchSleepRecovery.currentSession(this)?.let { resumeSleepConnection(it, "wake_window") }
         Log.i(TAG, "Potch alarm monitoring armed: alarmId=$alarmId target=$targetTimeMillis")
         Log.i(
             "WTF",

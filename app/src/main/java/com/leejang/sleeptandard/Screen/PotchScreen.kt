@@ -5,7 +5,10 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.provider.Settings
+import android.widget.Toast
+import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.DrawableRes
 import androidx.compose.foundation.background
@@ -27,6 +30,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.LinkOff
@@ -64,16 +69,23 @@ import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.core.content.ContextCompat
 import com.leejang.sleeptandard.Component.neumorphicBackground
 import com.leejang.sleeptandard.Potch.DiscoveredPotch
 import com.leejang.sleeptandard.Potch.PotchBleViewModel
+import com.leejang.sleeptandard.Potch.PotchRegistrationStage
 import com.leejang.sleeptandard.Potch.PotchServiceStateHolder
 import com.leejang.sleeptandard.Potch.PotchUnpairState
+import com.leejang.sleeptandard.Potch.V640LiveWaveforms
+import com.leejang.sleeptandard.Potch.V640Waveforms
 import com.leejang.sleeptandard.ui.theme.AppIcons
 import com.leejang.sleeptandard.ui.theme.Key
 import com.leejang.sleeptandard.ui.theme.SkyBlue
 import com.leejang.sleeptandard.ui.theme.White
+import kotlinx.coroutines.awaitCancellation
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -83,19 +95,35 @@ fun PotchScreen(
     openConnectionSheetInitially: Boolean = false,
 ) {
     val context = LocalContext.current
+    val activity = LocalActivity.current
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
     val bleState by potchViewModel.bleState.collectAsState()
+    val registration by potchViewModel.deviceRegistration.collectAsState()
+    val connectedRssiDbm by PotchServiceStateHolder.connectedRssiDbm.collectAsState()
     val processorState by potchViewModel.processorState.collectAsState()
     val sensingState by PotchServiceStateHolder.sensingState.collectAsState()
     val unpairState by PotchServiceStateHolder.unpairState.collectAsState()
     val latestData = processorState.lastParsedData
-    var showConnectionSheet by remember { mutableStateOf(openConnectionSheetInitially) }
-    var selectedAddress by remember { mutableStateOf<String?>(null) }
-    var displayedDevices by remember { mutableStateOf<List<DiscoveredPotch>>(emptyList()) }
+    var showConnectionSheet by remember { mutableStateOf(openConnectionSheetInitially || registration != null) }
+    var selectedAddress by remember { mutableStateOf(registration?.address) }
+    var displayedDevices by remember { mutableStateOf(bleState.discoveredDevices) }
     var permissionDenied by remember { mutableStateOf(false) }
     var unpairAddress by rememberSaveable { mutableStateOf<String?>(null) }
     val isPotchConnected = bleState.isConnected || bleState.isNotificationReady
+    val canShowWaveforms = bleState.isNotificationReady && bleState.v640SensorMode != null
     val canShowUnpair = bleState.isNotificationReady && bleState.v640SensorMode != null &&
         (bleState.supportsWrite || bleState.supportsWriteWithoutResponse)
+
+    LaunchedEffect(lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            PotchServiceStateHolder.setLinkSignalVisible(true)
+            try {
+                awaitCancellation()
+            } finally {
+                PotchServiceStateHolder.setLinkSignalVisible(false)
+            }
+        }
+    }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
@@ -110,8 +138,36 @@ fun PotchScreen(
         }
     }
 
+    val companionApprovalLauncher =
+        rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) {
+            potchViewModel.onCompanionApprovalResult()
+        }
+    LaunchedEffect(registration, showConnectionSheet, lifecycle) {
+        val pending = registration ?: return@LaunchedEffect
+        if (!showConnectionSheet) return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            when (val stage = pending.stage) {
+                is PotchRegistrationStage.ShowApproval -> {
+                    if (potchViewModel.markApprovalLaunched(pending)) {
+                        runCatching { companionApprovalLauncher.launch(IntentSenderRequest.Builder(stage.sender).build()) }
+                            .onFailure { potchViewModel.onCompanionApprovalResult() }
+                    }
+                }
+                is PotchRegistrationStage.Connect -> {
+                    potchViewModel.continuePotchRegistration(pending)
+                    if (!stage.companionAvailable) {
+                        Toast.makeText(context, "일반 Bluetooth 연결을 이어갑니다.", Toast.LENGTH_SHORT).show()
+                    }
+                }
+                else -> Unit
+            }
+        }
+    }
+
     LaunchedEffect(openConnectionSheetInitially) {
-        if (!openConnectionSheetInitially || isPotchConnected) return@LaunchedEffect
+        if (!openConnectionSheetInitially || isPotchConnected || selectedAddress != null || registration != null) {
+            return@LaunchedEffect
+        }
 
         showConnectionSheet = true
         selectedAddress = null
@@ -139,7 +195,9 @@ fun PotchScreen(
     }
 
     val cleanupConnectionOnDispose by rememberUpdatedState<() -> Unit> {
-        if (showConnectionSheet && !bleState.isNotificationReady) {
+        if ((activity?.isChangingConfigurations != true || registration == null) &&
+            showConnectionSheet && !potchViewModel.cancelPotchRegistration() && !bleState.isNotificationReady
+        ) {
             if (selectedAddress != null || bleState.isConnecting ||
                 bleState.isConnected || bleState.isReconnecting
             ) {
@@ -174,88 +232,105 @@ fun PotchScreen(
             .fillMaxSize()
             .padding(horizontal = 28.dp),
     ) {
-        Spacer(Modifier.height(32.dp))
-
-        Text(
-            text = "팟치",
-            style = MaterialTheme.typography.bodyMedium.copy(
-                fontSize = 20.sp,
-                color = White
-            )
-        )
-
-        Spacer(Modifier.height(24.dp))
-
-        Box(
-            modifier = Modifier.fillMaxWidth(),
-            contentAlignment = Alignment.CenterEnd
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .verticalScroll(rememberScrollState())
         ) {
+            Spacer(Modifier.height(32.dp))
+
             Row(
-                modifier = Modifier
-                    .width(160.dp)
-                    .height(48.dp)
-                    .neumorphicBackground(
-                        highlightColor = Color(0xFFB9C8DF).copy(alpha = 0.1f)
-                    )
-                    .innerShadow(
-                        shape = RoundedCornerShape(30.dp),
-                        shadow = Shadow(
-                            radius = 25.dp,
-                            spread = (-12).dp,
-                            color = Color(0xFF030E1E).copy(alpha = 0.8f),
-                            offset = DpOffset(x = 5.dp, y = 6.dp)
-                        )
-                    )
-                    .clickable { },
-                horizontalArrangement = Arrangement.Center,
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "업데이트 하러가기",
-                    style = MaterialTheme.typography.bodySmall.copy(
-                        fontSize = 14.sp,
+                    text = "팟치",
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontSize = 20.sp,
                         color = White
                     )
                 )
-                Spacer(Modifier.width(10.dp))
-                Icon(
-                    painter = painterResource(AppIcons.HomeArrowRight),
-                    contentDescription = null,
-                    modifier = Modifier.size(12.dp),
-                    tint = White
-                )
+                if (bleState.isNotificationReady) PotchLinkSignalIndicator(connectedRssiDbm)
             }
-        }
 
-        Spacer(Modifier.height(54.dp))
+            Spacer(Modifier.height(24.dp))
 
-        Column(modifier = Modifier.fillMaxWidth()) {
-            Row(
+            Box(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                contentAlignment = Alignment.CenterEnd
             ) {
-                PotchStatusCard(
-                    modifier = Modifier.weight(1f),
-                    iconRes = AppIcons.PotchHeartBeat,
-                    label = "심박수",
-                    value = heartRateText
-                )
-                PotchStatusCard(
-                    modifier = Modifier.weight(1f),
-                    iconRes = AppIcons.PotchTemp,
-                    label = "체온",
-                    value = temperatureText
-                )
-                PotchStatusCard(
-                    modifier = Modifier.weight(1f),
-                    iconRes = AppIcons.PotchBattery,
-                    label = "배터리",
-                    value = batteryText
-                )
+                Row(
+                    modifier = Modifier
+                        .width(160.dp)
+                        .height(48.dp)
+                        .neumorphicBackground(
+                            highlightColor = Color(0xFFB9C8DF).copy(alpha = 0.1f)
+                        )
+                        .innerShadow(
+                            shape = RoundedCornerShape(30.dp),
+                            shadow = Shadow(
+                                radius = 25.dp,
+                                spread = (-12).dp,
+                                color = Color(0xFF030E1E).copy(alpha = 0.8f),
+                                offset = DpOffset(x = 5.dp, y = 6.dp)
+                            )
+                        )
+                        .clickable { },
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "업데이트 하러가기",
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontSize = 14.sp,
+                            color = White
+                        )
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Icon(
+                        painter = painterResource(AppIcons.HomeArrowRight),
+                        contentDescription = null,
+                        modifier = Modifier.size(12.dp),
+                        tint = White
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(54.dp))
+
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    PotchStatusCard(
+                        modifier = Modifier.weight(1f),
+                        iconRes = AppIcons.PotchHeartBeat,
+                        label = "심박수",
+                        value = heartRateText
+                    )
+                    PotchStatusCard(
+                        modifier = Modifier.weight(1f),
+                        iconRes = AppIcons.PotchTemp,
+                        label = "체온",
+                        value = temperatureText
+                    )
+                    PotchStatusCard(
+                        modifier = Modifier.weight(1f),
+                        iconRes = AppIcons.PotchBattery,
+                        label = "배터리",
+                        value = batteryText
+                    )
+                }
+            }
+
+            if (canShowWaveforms) {
+                Spacer(Modifier.height(24.dp))
+                PotchLiveWaveformSection(processorState.v640LiveWaveforms)
             }
         }
-
-        Spacer(Modifier.weight(1f))
+        Spacer(Modifier.height(12.dp))
 
         if (canShowUnpair) {
             val unpairEnabled = !sensingState.hasAlarmRecording && unpairState == PotchUnpairState.IDLE
@@ -391,6 +466,7 @@ fun PotchScreen(
     if (showConnectionSheet) {
         val selectionStatus = when {
             selectedAddress == null -> null
+            registration != null -> PotchSelectionStatus.APPROVING
             bleState.isNotificationReady -> PotchSelectionStatus.COMPLETED
             bleState.lastError != null && !bleState.isConnecting && !bleState.isReconnecting ->
                 PotchSelectionStatus.FAILED
@@ -399,6 +475,11 @@ fun PotchScreen(
 
         fun cancelConnectionAttempt() {
             showConnectionSheet = false
+            if (potchViewModel.cancelPotchRegistration()) {
+                selectedAddress = null
+                displayedDevices = emptyList()
+                return
+            }
             if (bleState.isNotificationReady) {
                 selectedAddress = null
                 displayedDevices = emptyList()
@@ -422,7 +503,7 @@ fun PotchScreen(
                     (bleState.lastError != null && !bleState.isScanning),
             onSelect = { address ->
                 selectedAddress = address
-                potchViewModel.selectPotch(address)
+                potchViewModel.beginPotchRegistration(address)
             },
             onComplete = {
                 showConnectionSheet = false
@@ -431,6 +512,76 @@ fun PotchScreen(
             },
             onDismiss = ::cancelConnectionAttempt
         )
+    }
+}
+
+@Composable
+private fun PotchLinkSignalIndicator(rssiDbm: Int?) {
+    val (label, color) = when {
+        rssiDbm == null -> "감도 측정 중" to Color(0xFF94A3B8)
+        rssiDbm >= -60 -> "감도 좋음" to Color(0xFF54E2A0)
+        rssiDbm >= -80 -> "감도 보통" to Color(0xFFFFD166)
+        else -> "감도 나쁨" to Color(0xFFFF7777)
+    }
+    Row(
+        modifier = Modifier
+            .background(color.copy(alpha = 0.12f), CircleShape)
+            .padding(horizontal = 10.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(Modifier.size(6.dp).background(color, CircleShape))
+        Text(
+            text = if (rssiDbm == null) label else "$label · $rssiDbm dBm",
+            color = color,
+            style = MaterialTheme.typography.labelSmall
+        )
+    }
+}
+
+@Composable
+private fun PotchLiveWaveformSection(waveforms: V640LiveWaveforms) {
+    val electricalStatus = if (waveforms.leadOff) "전극 접촉을 확인해 주세요" else "신호 수집 대기 중"
+    val respirationStatus = if (waveforms.respirationSaturated) "임피던스 호흡 입력 포화" else electricalStatus
+    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        Text("실시간 파형", color = White, style = MaterialTheme.typography.titleMedium)
+        PotchWaveformCard("Green PPG 원본", waveforms.greenRaw, V640LiveWaveforms.GREEN_RATE_HZ)
+        PotchWaveformCard("Green PPG 심박 · 전처리", waveforms.greenHeart, V640LiveWaveforms.GREEN_RATE_HZ)
+        PotchWaveformCard("Green PPG 호흡 · 전처리", waveforms.greenRespiration,
+            V640LiveWaveforms.GREEN_RESPIRATION_RATE_HZ)
+        PotchWaveformCard("ECG 심박 · 전처리", waveforms.electrical.ecg,
+            V640Waveforms.ECG_RATE_HZ, electricalStatus)
+        PotchWaveformCard("ECG 호흡 · 전처리", waveforms.electrical.respiration,
+            V640Waveforms.RESPIRATION_RATE_HZ, respirationStatus)
+        Spacer(Modifier.height(2.dp))
+    }
+}
+
+@Composable
+private fun PotchWaveformCard(
+    title: String,
+    samples: List<Double>,
+    sampleRate: Int,
+    emptyMessage: String = "신호 수집 대기 중"
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(title, color = White, style = MaterialTheme.typography.titleSmall)
+        if (samples.size < 2) {
+            Text(emptyMessage, color = White.copy(alpha = 0.68f), style = MaterialTheme.typography.bodySmall)
+        } else {
+            Text(
+                "최근 %.1f초 · %d Hz".format(samples.size.toDouble() / sampleRate, sampleRate),
+                color = White.copy(alpha = 0.68f),
+                style = MaterialTheme.typography.bodySmall
+            )
+            SignalCanvas(
+                samples = samples,
+                detected = emptyList(),
+                accepted = emptyList(),
+                rejected = emptyList(),
+                modifier = Modifier.fillMaxWidth().height(132.dp)
+            )
+        }
     }
 }
 
@@ -486,6 +637,7 @@ private fun PotchStatusCard(
 }
 
 private enum class PotchSelectionStatus {
+    APPROVING,
     CONNECTING,
     COMPLETED,
     FAILED
@@ -536,6 +688,7 @@ private fun PotchConnectionSheet(
                 status?.let {
                     Text(
                         text = when (it) {
+                            PotchSelectionStatus.APPROVING -> "Android 승인 중"
                             PotchSelectionStatus.CONNECTING -> "연결 중..."
                             PotchSelectionStatus.COMPLETED -> "연결 완료!"
                             PotchSelectionStatus.FAILED -> "연결 실패"
@@ -546,7 +699,7 @@ private fun PotchConnectionSheet(
                             color = when (it) {
                                 PotchSelectionStatus.COMPLETED -> SkyBlue
                                 PotchSelectionStatus.FAILED -> Color(0xFFE05A5A)
-                                PotchSelectionStatus.CONNECTING -> White
+                                PotchSelectionStatus.APPROVING, PotchSelectionStatus.CONNECTING -> White
                             }
                         )
                     )

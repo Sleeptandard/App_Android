@@ -2,6 +2,7 @@ package com.leejang.sleeptandard.Potch
 
 import android.app.Application
 import android.content.Intent
+import android.content.IntentSender
 import android.os.Build
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
@@ -13,6 +14,15 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+
+internal sealed interface PotchRegistrationStage {
+    data object FindingApproval : PotchRegistrationStage
+    data class ShowApproval(val sender: IntentSender) : PotchRegistrationStage
+    data object AwaitingApproval : PotchRegistrationStage
+    data class Connect(val companionAvailable: Boolean) : PotchRegistrationStage
+}
+
+internal data class PotchDeviceRegistration(val address: String, val stage: PotchRegistrationStage)
 
 class PotchBleViewModel(
     application: Application
@@ -98,7 +108,73 @@ class PotchBleViewModel(
         ContextCompat.startForegroundService(context, intent)
     }
 
-    fun selectPotch(address: String) {
+    private val _deviceRegistration = MutableStateFlow<PotchDeviceRegistration?>(null)
+    internal val deviceRegistration: StateFlow<PotchDeviceRegistration?> = _deviceRegistration
+    private var registrationAttempt = 0
+
+    internal fun beginPotchRegistration(address: String) {
+        if (_deviceRegistration.value != null) return
+        val context = getApplication<Application>().applicationContext
+        if (!PotchCompanionDevice.isSupported(context) ||
+            PotchCompanionDevice.isAssociated(context, address) ||
+            !PotchBleForegroundService.pauseDiscoveryForApproval(address)
+        ) {
+            selectPotch(address)
+            return
+        }
+        val attempt = ++registrationAttempt
+        _deviceRegistration.value = PotchDeviceRegistration(address, PotchRegistrationStage.FindingApproval)
+        PotchCompanionDevice.associate(
+            context,
+            address,
+            onConfirmation = { sender ->
+                if (registrationAttempt == attempt &&
+                    _deviceRegistration.value?.stage == PotchRegistrationStage.FindingApproval
+                ) {
+                    _deviceRegistration.value = PotchDeviceRegistration(address, PotchRegistrationStage.ShowApproval(sender))
+                }
+            },
+            onComplete = { success ->
+                if (registrationAttempt == attempt &&
+                    _deviceRegistration.value?.stage == PotchRegistrationStage.FindingApproval
+                ) {
+                    _deviceRegistration.value = PotchDeviceRegistration(address, PotchRegistrationStage.Connect(success))
+                }
+            }
+        )
+    }
+
+    internal fun markApprovalLaunched(registration: PotchDeviceRegistration): Boolean {
+        if (_deviceRegistration.value != registration || registration.stage !is PotchRegistrationStage.ShowApproval) {
+            return false
+        }
+        _deviceRegistration.value = registration.copy(stage = PotchRegistrationStage.AwaitingApproval)
+        return true
+    }
+
+    internal fun onCompanionApprovalResult() {
+        val registration = _deviceRegistration.value ?: return
+        if (registration.stage != PotchRegistrationStage.AwaitingApproval) return
+        val context = getApplication<Application>().applicationContext
+        val associated = PotchCompanionDevice.isAssociated(context, registration.address)
+        _deviceRegistration.value = registration.copy(stage = PotchRegistrationStage.Connect(associated))
+    }
+
+    internal fun continuePotchRegistration(registration: PotchDeviceRegistration) {
+        if (_deviceRegistration.value != registration || registration.stage !is PotchRegistrationStage.Connect) return
+        _deviceRegistration.value = null
+        selectPotch(registration.address)
+    }
+
+    internal fun cancelPotchRegistration(): Boolean {
+        if (_deviceRegistration.value == null) return false
+        registrationAttempt++
+        _deviceRegistration.value = null
+        cancelDeviceDiscovery()
+        return true
+    }
+
+    private fun selectPotch(address: String) {
         val context = getApplication<Application>().applicationContext
         val intent = Intent(context, PotchBleForegroundService::class.java).apply {
             action = PotchBleForegroundService.ACTION_SELECT_DEVICE
