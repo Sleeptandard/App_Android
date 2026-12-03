@@ -140,14 +140,17 @@ fun PotchScreen(
         }
     }
 
+    var launchedApprovalFlow by rememberSaveable { mutableStateOf<String?>(null) }
     val companionApprovalLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
+            val flow = launchedApprovalFlow ?: return@rememberLauncherForActivityResult
+            launchedApprovalFlow = null
             val outcome = when (result.resultCode) {
                 Activity.RESULT_OK -> "approved"
                 Activity.RESULT_CANCELED -> "cancelled"
                 else -> "code_${result.resultCode}"
             }
-            potchViewModel.onCompanionApprovalResult(outcome)
+            potchViewModel.onCompanionApprovalResult(flow, outcome, result.data)
         }
     LaunchedEffect(registration, showConnectionSheet, lifecycle) {
         val pending = registration ?: return@LaunchedEffect
@@ -156,8 +159,12 @@ fun PotchScreen(
             when (val stage = pending.stage) {
                 is PotchRegistrationStage.ShowApproval -> {
                     if (potchViewModel.markApprovalLaunched(pending)) {
+                        launchedApprovalFlow = pending.flow
                         runCatching { companionApprovalLauncher.launch(IntentSenderRequest.Builder(stage.sender).build()) }
-                            .onFailure { potchViewModel.onCompanionApprovalResult("launch_failed") }
+                            .onFailure {
+                                launchedApprovalFlow = null
+                                potchViewModel.onCompanionApprovalResult(pending.flow, "launch_failed")
+                            }
                     }
                 }
                 is PotchRegistrationStage.Connect -> {
@@ -202,7 +209,9 @@ fun PotchScreen(
     }
 
     val cleanupConnectionOnDispose by rememberUpdatedState<() -> Unit> {
-        if ((activity?.isChangingConfigurations != true || registration == null) &&
+        if (activity?.isChangingConfigurations == true && registration != null) {
+            potchViewModel.onCompanionActivityRecreated()
+        } else if (
             showConnectionSheet && !potchViewModel.cancelPotchRegistration() && !bleState.isNotificationReady
         ) {
             if (selectedAddress != null || bleState.isConnecting ||
@@ -482,7 +491,7 @@ fun PotchScreen(
                     (bleState.lastError != null && !bleState.isScanning),
             onSelect = { address ->
                 selectedAddress = address
-                potchViewModel.beginPotchRegistration(address)
+                potchViewModel.beginPotchRegistration(address, activity)
             },
             onComplete = {
                 showConnectionSheet = false

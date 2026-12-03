@@ -1,5 +1,6 @@
 package com.leejang.sleeptandard.Potch
 
+import android.app.Activity
 import android.bluetooth.le.ScanFilter
 import android.companion.AssociationInfo
 import android.companion.AssociationRequest
@@ -9,6 +10,7 @@ import android.companion.CompanionDeviceService
 import android.companion.DevicePresenceEvent
 import android.companion.ObservingDevicePresenceRequest
 import android.content.Context
+import android.content.Intent
 import android.content.IntentSender
 import android.content.pm.PackageManager
 import android.os.Build
@@ -16,6 +18,8 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import androidx.annotation.RequiresApi
+import androidx.core.content.ContextCompat
+import androidx.core.content.IntentCompat
 import androidx.core.content.edit
 
 /** The app uses an OS association for the Potch selected during setup. */
@@ -39,15 +43,17 @@ internal object PotchCompanionDevice {
     }
 
     fun associate(
-        context: Context,
+        activity: Activity,
         address: String,
         flow: String,
         onConfirmation: (IntentSender) -> Unit,
         onComplete: (Boolean) -> Unit
     ) {
-        val debug = PotchDebugLog(context)
-        val manager = manager(context) ?: return onComplete(false)
-        if (isAssociated(context, address)) return onComplete(true)
+        val app = activity.applicationContext
+        val debug = PotchDebugLog(app)
+        // Android 12 ties the legacy association callback to the Activity owning this manager.
+        val registrationManager = manager(activity) ?: return onComplete(false)
+        if (isAssociated(app, address)) return onComplete(true)
         val started = query(false) {
             val filter = BluetoothLeDeviceFilter.Builder()
                 .setScanFilter(ScanFilter.Builder().setDeviceAddress(address).build())
@@ -55,6 +61,10 @@ internal object PotchCompanionDevice {
             val request = AssociationRequest.Builder().addDeviceFilter(filter).setSingleDevice(true).build()
             val callback = object : CompanionDeviceManager.Callback() {
                 override fun onDeviceFound(chooserLauncher: IntentSender) = onConfirmation(chooserLauncher)
+
+                @RequiresApi(33)
+                override fun onAssociationPending(intentSender: IntentSender) = onConfirmation(intentSender)
+
                 override fun onFailure(error: CharSequence?) {
                     debug.connectionEvent("companion_association_failed", "error=${error ?: "-"}", flow)
                     onComplete(false)
@@ -65,20 +75,31 @@ internal object PotchCompanionDevice {
                     val associatedAddress = associationInfo.deviceMacAddress?.toString()
                     val matches = address.equals(associatedAddress, true)
                     debug.connectionEvent("companion_association_result", "matched=$matches", flow)
-                    if (!matches) query(Unit) { manager.disassociate(associationInfo.id) }
-                    if (matches && address.equals(PotchSleepRecovery.registeredAddress(context), true)) {
-                        PotchSleepRecovery.syncObservation(context)
-                    }
+                    if (!matches) query(Unit) { manager(app)?.disassociate(associationInfo.id) }
                     onComplete(matches)
                 }
             }
-            manager.associate(request, callback, Handler(Looper.getMainLooper()))
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registrationManager.associate(request, ContextCompat.getMainExecutor(app), callback)
+            } else {
+                registrationManager.associate(request, callback, Handler(Looper.getMainLooper()))
+            }
             true
         }
         if (!started) {
             debug.connectionEvent("companion_association_failed", "reason=request_failed", flow)
             onComplete(false)
         }
+    }
+
+    fun confirmedAssociation(context: Context, address: String, data: Intent?): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && data != null) {
+            val association = query(null) {
+                IntentCompat.getParcelableExtra(data, CompanionDeviceManager.EXTRA_ASSOCIATION, AssociationInfo::class.java)
+            }
+            if (association != null) return address.equals(association.deviceMacAddress?.toString(), true)
+        }
+        return isAssociated(context, address)
     }
 
     @Synchronized

@@ -1,5 +1,6 @@
 package com.leejang.sleeptandard.Potch
 
+import android.app.Activity
 import android.app.Application
 import android.content.Context
 import android.content.Intent
@@ -13,8 +14,12 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+
+private const val LEGACY_COMPANION_DISCOVERY_TIMEOUT_MS = 25_000L
 
 internal sealed interface PotchRegistrationStage {
     data object FindingApproval : PotchRegistrationStage
@@ -27,7 +32,12 @@ internal data class PotchDeviceRegistration(
     val address: String,
     val stage: PotchRegistrationStage,
     val flow: String
-)
+) {
+    fun complete(expectedFlow: String, companionAvailable: Boolean): PotchDeviceRegistration? {
+        if (flow != expectedFlow || stage is PotchRegistrationStage.Connect) return null
+        return copy(stage = PotchRegistrationStage.Connect(companionAvailable))
+    }
+}
 
 class PotchBleViewModel(
     application: Application
@@ -115,9 +125,8 @@ class PotchBleViewModel(
 
     private val _deviceRegistration = MutableStateFlow<PotchDeviceRegistration?>(null)
     internal val deviceRegistration: StateFlow<PotchDeviceRegistration?> = _deviceRegistration
-    private var registrationAttempt = 0
 
-    internal fun beginPotchRegistration(address: String) {
+    internal fun beginPotchRegistration(address: String, activity: Activity?) {
         if (_deviceRegistration.value != null) return
         val context = getApplication<Application>().applicationContext
         val flow = newPotchConnectionId()
@@ -125,70 +134,92 @@ class PotchBleViewModel(
         val approval = when {
             !PotchCompanionDevice.isSupported(context) -> "unsupported"
             PotchCompanionDevice.isAssociated(context, address) -> "already_associated"
+            activity == null || activity.isFinishing || activity.isDestroyed -> "activity_unavailable"
             !PotchBleForegroundService.pauseDiscoveryForApproval(address) -> "selection_unavailable"
             else -> "requested"
         }
         debug.connectionEvent("potch_selected", "approval=$approval", flow)
-        if (approval != "requested") {
+        if (approval != "requested" || activity == null) {
             selectPotch(address, flow)
             return
         }
-        val attempt = ++registrationAttempt
         val registration = PotchDeviceRegistration(address, PotchRegistrationStage.FindingApproval, flow)
         _deviceRegistration.value = registration
         PotchCompanionDevice.associate(
-            context,
+            activity,
             address,
             flow,
             onConfirmation = { sender ->
-                if (registrationAttempt == attempt &&
-                    _deviceRegistration.value?.stage == PotchRegistrationStage.FindingApproval
-                ) {
+                val ready = registration.copy(stage = PotchRegistrationStage.ShowApproval(sender))
+                if (_deviceRegistration.compareAndSet(registration, ready)) {
                     debug.connectionEvent("companion_approval_ready", flow = flow)
-                    _deviceRegistration.value = registration.copy(stage = PotchRegistrationStage.ShowApproval(sender))
                 }
             },
             onComplete = { success ->
-                if (registrationAttempt == attempt &&
-                    _deviceRegistration.value?.stage == PotchRegistrationStage.FindingApproval
-                ) {
-                    debug.connectionEvent("companion_approval_result", "source=callback associated=$success", flow)
-                    _deviceRegistration.value = registration.copy(stage = PotchRegistrationStage.Connect(success))
-                }
+                completeCompanionRegistration(flow, "source=callback", success)
             }
         )
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            viewModelScope.launch {
+                // Legacy companion discovery can stop scanning without delivering a failure callback.
+                withTimeoutOrNull(LEGACY_COMPANION_DISCOVERY_TIMEOUT_MS) {
+                    _deviceRegistration.first { it != registration }
+                    true
+                } ?: completeCompanionRegistration(flow, "source=discovery result=timeout", false)
+            }
+        }
     }
 
     internal fun markApprovalLaunched(registration: PotchDeviceRegistration): Boolean {
-        if (_deviceRegistration.value != registration || registration.stage !is PotchRegistrationStage.ShowApproval) {
-            return false
-        }
-        _deviceRegistration.value = registration.copy(stage = PotchRegistrationStage.AwaitingApproval)
+        if (registration.stage !is PotchRegistrationStage.ShowApproval) return false
+        val awaiting = registration.copy(stage = PotchRegistrationStage.AwaitingApproval)
+        if (!_deviceRegistration.compareAndSet(registration, awaiting)) return false
         PotchDebugLog(getApplication()).connectionEvent("companion_approval_launch", flow = registration.flow)
         return true
     }
 
-    internal fun onCompanionApprovalResult(result: String) {
+    internal fun onCompanionApprovalResult(flow: String, result: String, data: Intent? = null) {
         val registration = _deviceRegistration.value ?: return
-        if (registration.stage != PotchRegistrationStage.AwaitingApproval) return
+        if (registration.flow != flow || registration.stage != PotchRegistrationStage.AwaitingApproval) return
         val context = getApplication<Application>().applicationContext
-        val associated = PotchCompanionDevice.isAssociated(context, registration.address)
+        val associated = result == "approved" &&
+            PotchCompanionDevice.confirmedAssociation(context, registration.address, data)
+        completeCompanionRegistration(flow, "source=chooser result=$result", associated)
+    }
+
+    internal fun onCompanionActivityRecreated() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) return
+        val registration = _deviceRegistration.value ?: return
+        if (registration.stage == PotchRegistrationStage.FindingApproval ||
+            registration.stage is PotchRegistrationStage.ShowApproval
+        ) {
+            completeCompanionRegistration(registration.flow, "source=activity result=recreated", false)
+        }
+    }
+
+    private fun completeCompanionRegistration(flow: String, detail: String, associated: Boolean) {
+        val registration = _deviceRegistration.value ?: return
+        val completed = registration.complete(flow, associated) ?: return
+        if (!_deviceRegistration.compareAndSet(registration, completed)) return
+        val context = getApplication<Application>().applicationContext
         PotchDebugLog(context).connectionEvent(
-            "companion_approval_result", "source=chooser result=$result associated=$associated", registration.flow
+            "companion_approval_result", "$detail associated=$associated", flow
         )
-        _deviceRegistration.value = registration.copy(stage = PotchRegistrationStage.Connect(associated))
+        if (associated && registration.address.equals(PotchSleepRecovery.registeredAddress(context), true)) {
+            PotchSleepRecovery.syncObservation(context)
+        }
     }
 
     internal fun continuePotchRegistration(registration: PotchDeviceRegistration) {
-        if (_deviceRegistration.value != registration || registration.stage !is PotchRegistrationStage.Connect) return
-        _deviceRegistration.value = null
+        if (registration.stage !is PotchRegistrationStage.Connect ||
+            !_deviceRegistration.compareAndSet(registration, null)
+        ) return
         selectPotch(registration.address, registration.flow)
     }
 
     internal fun cancelPotchRegistration(): Boolean {
         val registration = _deviceRegistration.value ?: return false
-        registrationAttempt++
-        _deviceRegistration.value = null
+        if (!_deviceRegistration.compareAndSet(registration, null)) return false
         PotchDebugLog(getApplication()).connectionEvent("potch_registration_cancelled", flow = registration.flow)
         cancelDeviceDiscovery()
         return true
