@@ -295,6 +295,7 @@ fun ExperimentScreen(
                 when (processorState.heartRateDiagnostics.source) {
                     HeartRateSource.ECG -> "ECG"
                     HeartRateSource.GREEN -> "PPG 보조"
+                    HeartRateSource.PPG_3CH -> "3채널 PPG 보조"
                     HeartRateSource.NONE -> null
                 }
             } else null,

@@ -55,9 +55,11 @@ internal object V640Hrv {
         )
     }
 
-    fun spectrum(intervals: List<V640BeatInterval>, now: Double, respirationBpm: Double): Spectrum {
+    fun spectrum(
+        intervals: List<V640BeatInterval>, now: Double, respirationBpm: Double, windowSeconds: Double = 180.0
+    ): Spectrum {
         val group = intervals.lastOrNull()?.continuity ?: return Spectrum()
-        val recent = intervals.filter { it.time >= now - 180.0 && it.continuity == group }
+        val recent = intervals.filter { it.time >= now - windowSeconds && it.continuity == group }
         if (recent.size < 60) return Spectrum()
         val median = V640Dsp.median(recent.map { it.millis })
         val selected = mutableListOf<V640BeatInterval>()

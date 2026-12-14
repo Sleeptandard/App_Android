@@ -58,6 +58,34 @@ internal object V640Dsp {
         return DoubleArray(nFft / 2 + 1) { real[it] * real[it] + imag[it] * imag[it] }
     }
 
+    /** Unpadded DFT bins for the optical HR quality test. */
+    fun exactBandPower(signal: DoubleArray, bins: IntRange): DoubleArray {
+        if (Integer.bitCount(signal.size) == 1) {
+            return fftPower(signal, signal.size).copyOfRange(bins.first, bins.last + 1)
+        }
+        return DoubleArray(bins.count()) { index ->
+            val coefficient = 2.0 * cos(2.0 * PI * (bins.first + index) / signal.size)
+            var previous = 0.0
+            var older = 0.0
+            for (value in signal) {
+                val next = value + coefficient * previous - older
+                older = previous
+                previous = next
+            }
+            maxOf(0.0, previous * previous + older * older - coefficient * previous * older)
+        }
+    }
+
+    fun sampleBound(times: DoubleArray, target: Double, afterEqual: Boolean = false): Int {
+        var lo = 0
+        var hi = times.size
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            if (times[mid] < target || (afterEqual && times[mid] == target)) lo = mid + 1 else hi = mid
+        }
+        return lo
+    }
+
     fun firBandpass(fs: Double, low: Double, high: Double, taps: Int): DoubleArray {
         val window = hamming(taps)
         val kernel = DoubleArray(taps) { i ->

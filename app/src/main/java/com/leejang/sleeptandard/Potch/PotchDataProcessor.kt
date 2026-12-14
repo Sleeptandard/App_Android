@@ -50,7 +50,8 @@ enum class HeartRatePeakPolarity {
 enum class HeartRateSource {
     NONE,
     GREEN,
-    ECG
+    ECG,
+    PPG_3CH
 }
 
 data class HeartRateDiagnostics(
@@ -772,7 +773,11 @@ class PotchDataProcessor(
         if (continuityChanged) {
             v640EcgContinuity = continuity
             if (!chunk.leadOff || _state.value.v640Frame?.leadOffFlag != 1.0) {
-                val reason = if (chunk.leadOff) "V640 ECG lead-off" else "V640 ECG discontinuity"
+                val reason = when {
+                    chunk.leadOff -> "V640 ECG lead-off"
+                    v640Processor.ecg.referenceRebuilt -> "V640 ECG detector reference rebuilt"
+                    else -> "V640 ECG discontinuity"
+                }
                 arousalCalculator.onHeartRateDiscontinuity(reason)
                 _state.update {
                     it.copy(continuityBreakCount = it.continuityBreakCount + 1, lastContinuityBreakReason = reason)
@@ -835,12 +840,12 @@ class PotchDataProcessor(
             heartRateFresh = estimate != null,
             source = when (frame.hrSource) {
                 1.0 -> HeartRateSource.ECG
-                2.0 -> HeartRateSource.GREEN
+                2.0 -> HeartRateSource.PPG_3CH
                 else -> HeartRateSource.NONE
             },
             sourceLog = when (frame.hrSource) {
                 1.0 -> "ADS1292R CH2 ECG"
-                2.0 -> "Green PPG fallback"
+                2.0 -> "3-channel PPG fallback"
                 else -> null
             },
             crcErrorCount = counters.crcErrorCount,

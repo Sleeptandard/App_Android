@@ -1,25 +1,17 @@
+
 package com.leejang.sleeptandard.Potch
 
 import kotlin.math.abs
-import kotlin.math.ceil
-import kotlin.math.floor
-import kotlin.math.ln
-import kotlin.math.sqrt
+import kotlin.math.pow
 
-/** iOS SwiftPPGEngine: ECG-synchronized optical features and motion-gated Green HR. */
+/** Three optical wavelengths with motion gating and ECG-synchronized Green pulse features. */
 internal class V640PpgEngine(private val psdInterval: Int) {
     data class Output(
-        val pi: Double, val pwad: Double, val ptt: Double, val pttDrop: Double,
-        val sqi: Double, val hr: Double, val gatedHr: Double, val hrQuality: Double
+        val pi: Double, val pwad: Double, val ptt: Double, val pttDrop: Double, val sqi: Double,
+        val greenHr: Double, val threeChannelHr: Double, val gatedHr: Double, val hrQuality: Double,
+        val rmssd: Double, val lfHf: Double, val rr: Double, val rrv: Double
     )
 
-    private data class Hr(val bpm: Double, val quality: Double)
-    private val pwadStages = listOf(
-        V640SosStage(0.008245939688693778, 0.016491879377387556, 0.008245939688693778,
-            -1.7517647747882332, 0.7876228897888066, 0.9115949039877719, -0.716241763753538),
-        V640SosStage(1.0, -2.0, 1.0, -1.9642886136014506, 0.9651579277416682,
-            -0.9198408436764657, 0.9198408436764657)
-    )
     companion object {
         private val hrStages = listOf(
             V640SosStage(0.004446527860461536, 0.008893055720923072, 0.004446527860461536,
@@ -27,132 +19,115 @@ internal class V640PpgEngine(private val psdInterval: Int) {
             V640SosStage(1.0, -2.0, 1.0, -1.9615766832592911, 0.9628482189218145,
                 -0.8289199604629105, 0.8289199604629105)
         )
+        private val pwadStages = listOf(
+            V640SosStage(0.008245939688693776, 0.016491879377387553, 0.008245939688693776,
+                -1.7517647747882332, 0.7876228897888066, 0.9115949039877719, -0.7162417637535378),
+            V640SosStage(1.0, -2.0, 1.0, -1.9642886136014506, 0.9651579277416682,
+                -0.9198408436764655, 0.9198408436764655)
+        )
+        private val rrStages = listOf(
+            V640SosStage(0.05913792621113452, 0.11827585242226904, 0.05913792621113452,
+                -1.2190775072523679, 0.5135181309487722, 0.7442556472532558, -0.35341924005055425),
+            V640SosStage(1.0, -2.0, 1.0, -1.839701700667331, 0.8581900788379727,
+                -0.8033935734643902, 0.8033935734643902)
+        )
+        private val hrPriors = doubleArrayOf(1.45, 0.85, 0.85)
+        private val rrWindow = V640Dsp.hanning(240)
+        private val rrBins = (0..512).filter { binBpm(it) in 9.0..24.0 }
 
+        private fun binBpm(bin: Int) = bin * (4.0 * 60.0 / 1024.0)
+
+        // The live waveform display keeps its existing filter, separate from DP.
         fun filterHeartWave(samples: DoubleArray, mean: Double): DoubleArray =
             V640Sos.zeroPhase(hrStages, DoubleArray(samples.size) { samples[it] - mean })
+
+        fun filterDpHeartWave(samples: DoubleArray): DoubleArray {
+            val mean = samples.average()
+            return V640Sos.zeroPhase(hrStages, DoubleArray(samples.size) { samples[it] - mean })
+        }
     }
+
     private val pwadFilter = V640Sos(pwadStages, true)
     private val acTimes = ArrayDeque<Double>()
     private val acValues = ArrayDeque<Double>()
     private val dcHistory = ArrayDeque<Double>()
     private val pulseAmplitude = ArrayDeque<Pair<Double, Double>>()
     private val transitTime = ArrayDeque<Pair<Double, Double>>()
-    private val greenChunks = ArrayDeque<DoubleArray>()
     private var previousGreen: Double? = null
     private var lastAgc = -1e9
     private var lastMotion = -1e9
-    private var seconds = 0
-    private var lastHr: Hr? = null
-    private var lastHrTime = -1e9
-    private var negativeActive = false
-    private var positiveFailures = 0
-    private var positiveRecovery = 0
-    private var pendingBpm: Double? = null
-    private var pendingCount = 0
+    private var frames = 0
+
+    private var channels = Array(3) { V640OpticalChannel(psdInterval) }
+    private val baseline = Array(3) { ArrayDeque<Double>() }
+    private val modulation = Array(3) { ArrayDeque<Double>() }
+    private val rotation = Array(3) { ArrayDeque<Double>() }
+    private var fftRr = Double.NaN
+    private var fftRrTime = -1e9
 
     fun reset() {
         resetPulseFilter()
-        resetOpticalWindow()
         dcHistory.clear()
         pulseAmplitude.clear()
         transitTime.clear()
+        previousGreen = null
         lastAgc = -1e9
         lastMotion = -1e9
-        seconds = 0
-        lastHr = null
-        lastHrTime = -1e9
+        frames = 0
+        channels = Array(3) { V640OpticalChannel(psdInterval) }
+        resetRespiration()
     }
 
     private fun resetPulseFilter() {
         pwadFilter.reset()
         acTimes.clear()
         acValues.clear()
-        previousGreen = null
     }
 
-    private fun resetOpticalWindow() {
-        greenChunks.clear()
-        resetPolarity()
+    private fun resetRespiration() {
+        for (axis in 0..2) {
+            baseline[axis].clear()
+            modulation[axis].clear()
+            rotation[axis].clear()
+        }
+        fftRr = Double.NaN
+        fftRrTime = -1e9
     }
 
-    private fun resetPolarity() {
-        negativeActive = false
-        positiveFailures = 0
-        positiveRecovery = 0
-        pendingBpm = null
-        pendingCount = 0
-    }
-
-    fun step(now: Double, times: DoubleArray, green: DoubleArray, pendingR: ArrayDeque<Double>,
-             activity10: Double, strongMotion: Boolean, discontinuity: Boolean): Output {
-        seconds++
+    fun step(
+        now: Double, times: DoubleArray, green: DoubleArray, red: DoubleArray, ir: DoubleArray,
+        gyro: ShortArray, pendingR: ArrayDeque<Double>, activity10: Double, strongMotion: Boolean, discontinuity: Boolean
+    ): Output {
+        frames++
         if (strongMotion) lastMotion = now
-        if (discontinuity) {
-            resetOpticalWindow()
-            resetPulseFilter()
-        } else if (green.isNotEmpty()) {
-            if (green.average() < 100.0 || green.count { it >= 524287.0 }.toDouble() / green.size > 0.10) {
-                resetOpticalWindow()
-            } else {
-                greenChunks.appendBounded(green, 12)
-                if (seconds % psdInterval == 0 || seconds == 3 || seconds == 4) {
-                    val samples = greenChunks.flatMap { it.asList() }.takeLast(1536).toDoubleArray()
-                    val selected = opticalHr(samples, negativeActive || lastHrTime < now - 10.0)
-                    if (selected != null) {
-                        lastHr = selected
-                        lastHrTime = now
-                    }
-                }
-            }
-        }
-        val hr = lastHr.takeIf { now - lastHrTime <= 10.0 }
-        val gated = hr?.bpm?.takeIf { now - lastMotion >= 12.0 } ?: Double.NaN
+        val gated = now - lastMotion < 12.0
+        if (discontinuity) resetRespiration()
 
-        if (green.isNotEmpty()) {
-            val jump = previousGreen?.let { abs(green[0] - it) > 3000.0 } == true ||
-                (1..green.lastIndex).any { abs(green[it] - green[it - 1]) > 3000.0 }
-            if (jump) {
-                lastAgc = now
-                resetPulseFilter()
-            } else {
-                val ac = pwadFilter.process(green)
-                dcHistory.appendBounded(V640Dsp.median(green.asList()), 30)
-                for (i in times.indices) {
-                    acTimes.addLast(times[i])
-                    acValues.addLast(ac[i])
-                }
-            }
-            previousGreen = green.last()
+        val optical = arrayOf(green, red, ir)
+        for (axis in optical.indices) channels[axis].step(now, times, optical[axis], discontinuity, strongMotion)
+        appendRespiration(optical, gyro)
+        val hrs = channels.map { it.hr }
+        val quality = channels.filter { it.hr.isFinite() }.maxOfOrNull { it.hrQuality } ?: 0.0
+        val hrWeights = channels.mapIndexed { index, channel ->
+            if (quality >= 0.40 && channel.hrQuality < 0.25) 0.0 else channel.hrQuality * hrPriors[index]
         }
-        while (acTimes.firstOrNull()?.let { it < now - 3.0 } == true) {
-            acTimes.removeFirst()
-            acValues.removeFirst()
+        val threeChannelHr = fuse(hrs, hrWeights, hrs, 8.0)
+        val gatedHr = threeChannelHr.takeUnless { gated } ?: Double.NaN
+        var rmssd = Double.NaN
+        var lfHf = Double.NaN
+        var rr = Double.NaN
+        var rrv = Double.NaN
+        if (!gated) {
+            if (frames % psdInterval == 0 || frames == 60) updateFftRr(now)
+            rmssd = fuse(hrs, hrWeights, channels.map { it.rmssd }, 8.0)
+            val rates = channels.map { it.rr }
+            val rrWeights = channels.map { it.rrQuality }
+            rr = if (fftRr.isFinite() && now - fftRrTime <= 30.0) fftRr else fuse(rates, rrWeights, rates, 2.0)
+            rrv = fuse(rates, rrWeights, channels.map { it.rrv }, 2.0)
+            if (rr in 9.0..24.0) lfHf = fuse(hrs, hrWeights, channels.map { it.lfHf }, 8.0)
         }
-        while (pendingR.firstOrNull()?.let { it + 0.42 < now - 3.0 } == true) pendingR.removeFirst()
 
-        val agcQuiet = now - lastAgc >= 5.0
-        if (pendingR.isNotEmpty() && acTimes.size >= 12) {
-            while (pendingR.isNotEmpty()) {
-                val r = pendingR.first()
-                if (r + 0.42 > acTimes.last()) break
-                pendingR.removeFirst()
-                if (!agcQuiet) continue
-                val start = acTimes.indexOfFirst { it >= r + 0.08 }
-                val end = acTimes.indexOfLast { it <= r + 0.42 }
-                if (start < 0 || end - start + 1 < 10) continue
-                val wave = acValues.subList(start, end + 1)
-                val p2p = wave.max() - wave.min()
-                if (p2p <= 2.0 || p2p >= 25000.0) continue
-                pulseAmplitude.addLast(now to p2p)
-                val down = (start until end).minBy { acValues[it + 1] - acValues[it] }
-                val ms = (acTimes[down] - r) * 1000.0
-                if (ms in 80.0..420.0) transitTime.addLast(now to ms)
-            }
-        } else if (!agcQuiet) {
-            while (pendingR.firstOrNull()?.let { it <= now - 0.5 } == true) pendingR.removeFirst()
-        }
-        while (pulseAmplitude.firstOrNull()?.let { it.first < now - 125.0 } == true) pulseAmplitude.removeFirst()
-        while (transitTime.firstOrNull()?.let { it.first < now - 125.0 } == true) transitTime.removeFirst()
+        updatePulseFeatures(now, times, green, pendingR, discontinuity)
         val pwa15 = pulseAmplitude.filter { it.first >= now - 15.0 }.map { it.second }
         val ptt20 = transitTime.filter { it.first >= now - 20.0 }.map { it.second }
         var pi = Double.NaN
@@ -172,142 +147,142 @@ internal class V640PpgEngine(private val psdInterval: Int) {
             pttDrop = (V640Dsp.median(transitTime.map { it.second }) - ptt).coerceIn(-40.0, 80.0)
         }
         var sqi = (pwa15.size / 8.0).coerceIn(0.0, 1.0) * if (activity10 < 25.0) 1.0 else 0.3
-        if (!pi.isFinite() && gated.isFinite()) sqi = maxOf(sqi, hr!!.quality)
-        return Output(pi, pwad, ptt, pttDrop, sqi, hr?.bpm ?: Double.NaN, gated, hr?.quality ?: 0.0)
+        if (!pi.isFinite() && gatedHr.isFinite()) sqi = maxOf(sqi, quality)
+        return Output(pi, pwad, ptt, pttDrop, sqi, hrs[0], threeChannelHr, gatedHr, quality, rmssd, lfHf, rr, rrv)
     }
 
-    private fun opticalHr(x: DoubleArray, evaluateNegative: Boolean): Hr? {
-        val n = x.size
-        val mean = x.average()
-        if (n < 384 || mean < 100.0 || x.count { it >= 524287.0 }.toDouble() / n > 0.10 ||
-            (1 until n).any { abs(x[it] - x[it - 1]) > 4000.0 }
-        ) {
-            return selectPolarity(null, null)
+    private fun updatePulseFeatures(
+        now: Double, times: DoubleArray, green: DoubleArray, pendingR: ArrayDeque<Double>, discontinuity: Boolean
+    ) {
+        if (discontinuity) {
+            resetPulseFilter()
+            previousGreen = null
         }
-        val wave = filterHeartWave(x, mean)
-        val amp = V640Dsp.percentile(wave.asList(), 95.0) - V640Dsp.percentile(wave.asList(), 5.0)
-        if (amp < 10.0 || V640Dsp.percentile((1 until n).map { abs(wave[it] - wave[it - 1]) }, 99.0) / amp > 1.50) {
-            return selectPolarity(null, null)
-        }
-        val waveMean = wave.average()
-        val window = V640Dsp.hamming(n)
-        val fftSize = V640Dsp.nextPowerOfTwo(n)
-        val power = V640Dsp.fftPower(DoubleArray(n) { (wave[it] - waveMean) * window[it] }, fftSize)
-        val low = maxOf(1, ceil((40.0 / 60.0) * fftSize / 128.0).toInt())
-        val high = minOf(power.lastIndex, floor((180.0 / 60.0) * fftSize / 128.0).toInt())
-        if (high <= low) return selectPolarity(null, null)
-        val band = power.asList().subList(low, high + 1)
-        val total = band.sum()
-        if (total <= 0.0) return selectPolarity(null, null)
-        val prob = band.map { it / total }
-        val concentration = prob.max()
-        val entropy = -prob.sumOf { it * ln(maxOf(it, 1e-300)) } / ln(band.size.toDouble())
-        if (concentration < 0.12 || entropy > 0.82) return selectPolarity(null, null)
-        val positive = fit(wave, 1.0, concentration)
-        val negative = if (evaluateNegative) fit(wave, -1.0, concentration) else null
-        return selectPolarity(positive, negative)
-    }
-
-    private fun selectPolarity(positive: Hr?, negative: Hr?): Hr? {
-        if (!negativeActive) {
-            if (positive != null) {
-                resetPolarity()
-                return positive
-            }
-            positiveFailures++
-            if (negative == null) {
-                pendingBpm = null
-                pendingCount = 0
-            }
-            if (positiveFailures < 3 || negative == null) return null
-            pendingCount = if (pendingBpm?.let { abs(it - negative.bpm) <= 8.0 } == true) pendingCount + 1 else 1
-            pendingBpm = negative.bpm
-            if (pendingCount < 3) return null
-            negativeActive = true
-            positiveRecovery = 0
-            pendingBpm = null
-            pendingCount = 0
-            return negative
-        }
-        positiveRecovery = if (positive != null) positiveRecovery + 1 else 0
-        if (positiveRecovery >= 3) {
-            resetPolarity()
-            return positive
-        }
-        return negative
-    }
-
-    private fun fit(wave: DoubleArray, polarity: Double, concentration: Double): Hr? {
-        val signal = DoubleArray(wave.size) { maxOf(wave[it] * polarity, 0.0) }
-        val cumulative = DoubleArray(signal.size + 1)
-        for (i in signal.indices) cumulative[i + 1] = cumulative[i] + signal[i]
-        val moving = DoubleArray(signal.size) { i ->
-            val start = maxOf(0, i - 96)
-            val end = minOf(signal.size, i + 96)
-            (cumulative[end] - cumulative[start]) / (end - start)
-        }
-        val meanMoving = moving.average()
-        if (meanMoving <= 0.0) return null
-        var bestScore = Double.POSITIVE_INFINITY
-        var best: Hr? = null
-        for (percent in listOf(10, 20, 35, 50, 75, 100, 130, 160)) {
-            val peaks = roiPeaks(signal, moving, meanMoving * (percent * 0.01))
-            if (peaks.size < 5) continue
-            val positions = peaks.map { i ->
-                val l = signal[i - 1]
-                val r = signal[i + 1]
-                val den = l - 2.0 * signal[i] + r
-                i + if (abs(den) < 1e-12) 0.0 else (0.5 * (l - r) / den).coerceIn(-0.5, 0.5)
-            }
-            val raw = positions.zipWithNext { a, b -> (b - a) / 128.0 }.filter { it > 0.0 }
-            if (raw.size < 4 || 60.0 / raw.average() !in 40.0..180.0) continue
-            val sdsd = V640Dsp.std(raw.zipWithNext { a, b -> b - a })
-            if (sdsd > 0.200) continue
-            val physical = raw.filter { it in (1.0 / 3.0)..1.5 }
-            val physRatio = physical.size.toDouble() / raw.size
-            if (physical.size < 4 || physRatio < 0.75) continue
-            val median = V640Dsp.median(physical)
-            val used = physical.filter { abs(it - median) / median < 0.40 }
-            val accepted = used.size.toDouble() / raw.size
-            if (used.size < 4 || accepted < 0.60) continue
-            val cv = V640Dsp.std(raw) / raw.average()
-            fun clip(x: Double) = x.coerceIn(0.0, 1.0)
-            val quality = clip(1.0 - sdsd / 0.20) * 0.30 + clip(1.0 - cv / 0.30) * 0.20 +
-                clip((accepted - 0.60) / 0.40) * 0.20 + clip((used.size - 4.0) / 4.0) * 0.15 +
-                clip((physRatio - 0.75) / 0.25) * 0.15
-            val score = sdsd + 0.020 / sqrt(raw.size.toDouble()) + (1.0 - accepted) * 0.050 + (1.0 - quality) * 0.100
-            if (score < bestScore) {
-                bestScore = score
-                val mean = used.average()
-                val usedCv = V640Dsp.std(used) / maxOf(mean, 1e-9)
-                val amp = V640Dsp.percentile(signal.asList(), 95.0) - V640Dsp.percentile(signal.asList(), 5.0)
-                val baseQuality = clip(1.0 - usedCv) * 0.60 + clip(used.size / 6.0) * 0.25 + clip(amp / 1500.0) * 0.15
-                best = Hr(60.0 / mean, baseQuality * 0.35 + quality * 0.45 + clip((concentration - 0.12) / 0.48) * 0.20)
-            }
-        }
-        return best
-    }
-
-    private fun roiPeaks(signal: DoubleArray, moving: DoubleArray, offset: Double): List<Int> {
-        val peaks = mutableListOf<Int>()
-        var i = 1
-        while (i < signal.lastIndex) {
-            if (signal[i] <= moving[i] + offset) {
-                i++
-                continue
-            }
-            var best = i++
-            while (i < signal.lastIndex && signal[i] > moving[i] + offset) {
-                if (signal[i] > signal[best]) best = i
-                i++
-            }
-            val prior = peaks.lastOrNull()
-            if (prior != null && best - prior < 43) {
-                if (signal[best] > signal[prior]) peaks[peaks.lastIndex] = best
+        if (green.isNotEmpty()) {
+            val jump = previousGreen?.let { abs(green[0] - it) > 3000.0 } == true ||
+                (1 until green.size).any { abs(green[it] - green[it - 1]) > 3000.0 }
+            previousGreen = green.last()
+            if (jump) {
+                lastAgc = now
+                resetPulseFilter()
             } else {
-                peaks.add(best)
+                val ac = pwadFilter.process(green)
+                dcHistory.appendBounded(V640Dsp.median(green.asList()), 30)
+                for (i in times.indices) {
+                    acTimes.addLast(times[i])
+                    acValues.addLast(ac[i])
+                }
             }
         }
-        return peaks
+        while (acTimes.firstOrNull()?.let { it < now - 3.0 } == true) {
+            acTimes.removeFirst()
+            acValues.removeFirst()
+        }
+        // These beats cannot overlap the retained Green window, even if optical data resumes.
+        while (pendingR.firstOrNull()?.let { it + 0.42 < now - 3.0 } == true) pendingR.removeFirst()
+
+        val agcQuiet = now - lastAgc >= 5.0
+        if (pendingR.isNotEmpty() && acTimes.size >= 12) {
+            val t = acTimes.toDoubleArray()
+            while (pendingR.isNotEmpty()) {
+                val r = pendingR.first()
+                if (r + 0.42 > t.last()) break
+                pendingR.removeFirst()
+                if (!agcQuiet) continue
+                val start = V640Dsp.sampleBound(t, r + 0.08)
+                val end = V640Dsp.sampleBound(t, r + 0.42, afterEqual = true)
+                if (end - start < 10) continue
+                val indices = start until end
+                val p2p = indices.maxOf { acValues[it] } - indices.minOf { acValues[it] }
+                if (p2p <= 2.0 || p2p >= 25000.0) continue
+                pulseAmplitude.addLast(now to p2p)
+                val down = (start until end - 1).minBy { acValues[it + 1] - acValues[it] }
+                val ms = (t[down] - r) * 1000.0
+                if (acValues[down + 1] - acValues[down] < -1e-6 && ms in 80.0..420.0) {
+                    transitTime.addLast(now to ms)
+                }
+            }
+        } else if (!agcQuiet) {
+            while (pendingR.firstOrNull()?.let { it <= now - 0.5 } == true) pendingR.removeFirst()
+        }
+        while (pulseAmplitude.firstOrNull()?.let { it.first < now - 125.0 } == true) pulseAmplitude.removeFirst()
+        while (transitTime.firstOrNull()?.let { it.first < now - 125.0 } == true) transitTime.removeFirst()
+    }
+
+    private fun appendRespiration(optical: Array<DoubleArray>, gyro: ShortArray) {
+        for ((axis, samples) in optical.withIndex()) {
+            forQuarterBlocks(samples.size, 128) { start, end ->
+                val block = samples.asList().subList(start, end)
+                baseline[axis].appendBounded(block.average(), 240)
+                val amplitude = V640Dsp.percentile(block, 90.0) - V640Dsp.percentile(block, 10.0)
+                modulation[axis].appendBounded(amplitude, 240)
+            }
+        }
+        forQuarterBlocks(gyro.size / 3, 64) { start, end ->
+            for (axis in 0..2) {
+                val mean = (start until end).sumOf { gyro[it * 3 + axis].toDouble() } / (end - start)
+                rotation[axis].appendBounded(mean, 240)
+            }
+        }
+    }
+
+    private inline fun forQuarterBlocks(size: Int, nominal: Int, block: (Int, Int) -> Unit) {
+        if (size < 4) return
+        val step = minOf(size, nominal) / 4
+        for (i in 0..3) {
+            val end = if (i == 3 && size < nominal) size else (i + 1) * step
+            block(i * step, end)
+        }
+    }
+
+    private fun updateFftRr(now: Double) {
+        val combined = DoubleArray(rrBins.size)
+        var bestSnr = 0.0
+        for (axis in 0..2) bestSnr = maxOf(bestSnr, addSpectrum(combined, rotation[axis], 2.5, gyro = true))
+        for (axis in 0..2) {
+            bestSnr = maxOf(bestSnr, addSpectrum(combined, modulation[axis], 1.65, gyro = false))
+            bestSnr = maxOf(bestSnr, addSpectrum(combined, baseline[axis], 0.55, gyro = false))
+        }
+        if (bestSnr < 3.5 || combined.sum() <= 0.0) return
+        var peak = combined.indices.maxBy { combined[it] }
+        val bpm = binBpm(rrBins[peak])
+        val half = bpm * 0.5
+        if (bpm >= 17.0 && half >= 9.0) {
+            val center = rrBins.indices.minBy { abs(binBpm(rrBins[it]) - half) }
+            val candidate = (maxOf(0, center - 2)..minOf(rrBins.lastIndex, center + 2)).maxBy { combined[it] }
+            if (combined[candidate] >= 0.25 * combined[peak]) peak = candidate
+        }
+        fftRr = binBpm(rrBins[peak])
+        fftRrTime = now
+    }
+
+    private fun addSpectrum(combined: DoubleArray, ring: List<Double>, weight: Double, gyro: Boolean): Double {
+        if (ring.size < 240) return 0.0
+        val maxJump = if (gyro) 1500.0 else 2500.0
+        if ((1 until ring.size).any { abs(ring[it] - ring[it - 1]) > maxJump }) return 0.0
+        val mean = ring.average()
+        val center = ring.lastIndex * 0.5
+        val slope = ring.indices.sumOf { (it - center) * (ring[it] - mean) } /
+            ring.indices.sumOf { (it - center) * (it - center) }
+        val detrended = DoubleArray(ring.size) { ring[it] - mean - slope * (it - center) }
+        val filtered = if (gyro) detrended else V640Sos.zeroPhase(rrStages, detrended)
+        val dc = if (gyro) 0.0 else filtered.average()
+        val fft = V640Dsp.fftPower(DoubleArray(filtered.size) { (filtered[it] - dc) * rrWindow[it] }, 1024)
+        val power = rrBins.map { fft[it] * if (gyro) 1.0 else (binBpm(it) / 12.0).pow(0.7) }
+        val total = power.sum()
+        if (total <= 1e-12) return 0.0
+        val snr = power.max() / maxOf(1e-12, V640Dsp.median(power))
+        if (snr < 3.0) return 0.0
+        val scale = weight * minOf(snr, if (gyro) 40.0 else 30.0)
+        for (i in combined.indices) combined[i] += scale * (power[i] / total)
+        return snr
+    }
+
+    private fun fuse(references: List<Double>, weights: List<Double>, values: List<Double>, tolerance: Double): Double {
+        val peers = references.map { reference -> references.indices.filter { abs(reference - references[it]) <= tolerance } }
+        val best = peers.maxBy { group -> group.size * 4.0 + group.sumOf { weights[it] } }
+        val usable = best.filter { values[it].isFinite() }
+        val weight = usable.sumOf { weights[it] }
+        return if (weight > 0.0) usable.sumOf { values[it] * weights[it] } / weight else Double.NaN
     }
 }

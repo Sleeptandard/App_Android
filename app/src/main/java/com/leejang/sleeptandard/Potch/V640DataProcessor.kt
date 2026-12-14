@@ -15,7 +15,10 @@ internal data class V640Chunk(
     val imu: List<DoubleArray>,
     val leadOff: Boolean,
     val ecgDiscontinuity: Boolean,
-    val ppgDiscontinuity: Boolean
+    val ppgDiscontinuity: Boolean,
+    val red: DoubleArray = DoubleArray(0),
+    val ir: DoubleArray = DoubleArray(0),
+    val gyro: ShortArray = ShortArray(0)
 )
 
 /** Active packet assembly on the common MCU clock, drained on the app's 1 Hz tick. */
@@ -29,6 +32,7 @@ internal class V640ChunkAssembler {
     private var baseMcu: Long? = null
     private var baseElapsed = 0.0
     private var tick = 0
+    private var hasGyro = false
     private val ecgTimes = mutableListOf<Double>()
     private val ecg = mutableListOf<Double>()
     private val respiration = mutableListOf<Double>()
@@ -41,6 +45,7 @@ internal class V640ChunkAssembler {
         baseMcu = null
         baseElapsed = 0.0
         tick = 0
+        hasGyro = false
         clearChunk()
     }
 
@@ -95,6 +100,7 @@ internal class V640ChunkAssembler {
                 previousPpg = packet
                 for (i in packet.green.indices) opticalTimes.add(start + i / 128.0)
                 optical.add(packet)
+                if (packet.gyro.isNotEmpty()) hasGyro = true
             }
         }
         return gap
@@ -112,14 +118,24 @@ internal class V640ChunkAssembler {
             }
         }
         val green = DoubleArray(opticalTimes.size)
-        var offset = 0
+        val red = DoubleArray(opticalTimes.size)
+        val ir = DoubleArray(opticalTimes.size)
+        val gyro = ShortArray(if (hasGyro) 3 * imu.size else 0)
+        var opticalOffset = 0
+        var gyroOffset = 0
         for (packet in optical) {
-            for (sample in packet.green) green[offset++] = sample.toDouble()
+            for (i in packet.green.indices) {
+                green[opticalOffset] = packet.green[i].toDouble()
+                red[opticalOffset] = packet.red[i].toDouble()
+                ir[opticalOffset++] = packet.ir[i].toDouble()
+            }
+            if (packet.gyro.isNotEmpty()) packet.gyro.copyInto(gyro, gyroOffset)
+            gyroOffset += packet.imu.size / PotchV640Packet.IMU_SAMPLE_BYTES * 3
         }
         val result = V640Chunk(
             end, ecgTimes.toDoubleArray(), ecg.toDoubleArray(), respiration.toDoubleArray(),
             optical.toList(), opticalTimes.toDoubleArray(), green, imu,
-            previousEcg?.leadOff == true, ecgDiscontinuity, ppgDiscontinuity
+            previousEcg?.leadOff == true, ecgDiscontinuity, ppgDiscontinuity, red, ir, gyro
         )
         clearChunk()
         return result
@@ -173,7 +189,12 @@ data class V640DpFrame(
     val accStrongMotion: Double,
     val ppgHrGreen: Double,
     val ppgHr3ChGated: Double,
-    val ppgHrQuality: Double
+    val ppgHrQuality: Double,
+    val ppgHr3Ch: Double = Double.NaN,
+    val ppgHrvRmssd3Ch: Double = Double.NaN,
+    val ppgHrvLfHf3Ch: Double = Double.NaN,
+    val ppgRr3Ch: Double = Double.NaN,
+    val ppgRrvRmssd3Ch: Double = Double.NaN
 )
 
 data class V640Waveforms(
@@ -282,7 +303,7 @@ internal class V640DataProcessor {
             Double.NaN
         }
 
-        val filteredEcg = ecg.step(end, chunk.ecgTimes, chunk.ecg, leadOff, chunk.ecgDiscontinuity)
+        val filteredEcg = ecg.step(end, chunk.ecgTimes, chunk.ecg, leadOff, chunk.ecgDiscontinuity, strong)
         val filteredResp = respiration.step(end, chunk.respiration, ecg.lastPeakToPeak, leadOff, chunk.ecgDiscontinuity)
         if (filteredEcg.isEmpty()) {
             ecgWave.clear()
@@ -291,7 +312,10 @@ internal class V640DataProcessor {
             filteredEcg.forEach { ecgWave.appendBounded(it, 8 * V640Waveforms.ECG_RATE_HZ) }
             filteredResp.forEach { respirationWave.appendBounded(it, 30 * V640Waveforms.RESPIRATION_RATE_HZ) }
         }
-        val optical = ppg.step(end, chunk.opticalTimes, chunk.green, ecg.pendingRTimes, act10, strong, chunk.ppgDiscontinuity)
+        val optical = ppg.step(
+            end, chunk.opticalTimes, chunk.green, chunk.red, chunk.ir, chunk.gyro,
+            ecg.pendingRTimes, act10, strong, chunk.ppgDiscontinuity
+        )
         val nn = if (!leadOff) V640Hrv.windows(ecg.intervals, end) else V640Hrv.Windows()
         if (optical.gatedHr.isFinite()) ppgFallback.add(end to optical.gatedHr)
         ppgFallback.removeAll { it.first < end - 30.0 }
@@ -321,7 +345,7 @@ internal class V640DataProcessor {
             lastHrTrend = end
         }
         hrTrend.removeAll { it.first < end - 185.0 }
-        if (chunk.ecgDiscontinuity || end - lastRrTrend > 30.0) rrTrend.clear()
+        if (chunk.ecgDiscontinuity || leadOff || end - lastRrTrend > 30.0) rrTrend.clear()
         if (respiration.rr.isFinite() && sqiResp >= 0.35) {
             rrTrend.add(end to respiration.rr)
             lastRrTrend = end
@@ -346,7 +370,10 @@ internal class V640DataProcessor {
             rrChange3m = if (respiration.rr.isFinite()) V640Hrv.trend(rrTrend, end, true) else Double.NaN,
             accMicroVar = microStd, accMicroMaxDeltaG = microDelta,
             accMicroEvent = flag(microDelta >= 0.05), accStrongMotion = flag(strong),
-            ppgHrGreen = optical.hr, ppgHr3ChGated = optical.gatedHr, ppgHrQuality = optical.hrQuality
+            ppgHrGreen = optical.greenHr, ppgHr3Ch = optical.threeChannelHr,
+            ppgHr3ChGated = optical.gatedHr, ppgHrQuality = optical.hrQuality,
+            ppgHrvRmssd3Ch = optical.rmssd, ppgHrvLfHf3Ch = optical.lfHf,
+            ppgRr3Ch = optical.rr, ppgRrvRmssd3Ch = optical.rrv
         )
     }
 
