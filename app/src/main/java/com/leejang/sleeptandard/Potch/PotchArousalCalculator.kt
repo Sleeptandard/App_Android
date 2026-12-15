@@ -125,17 +125,15 @@ data class ArousalState(
     val hrvHf: Double? = null,
     val hrvLfHf: Double? = null,
 
-    // HRV 점수의 설계 비율은 LF/HF 70% + RMSSD 30%다.
+    // HRV 각성점수는 LF/HF로 산출한다.
     // 사용할 수 없는 구성요소는 점수 분모에서 제외하고, coverage/confidence만 낮춘다.
     val hrvScore: Double? = null,
     val hrvQuality: Double = 0.0,
     val hrvIbiCount: Int = 0,
 
     // 시간영역(RMSSD)과 주파수영역(LF/HF)을 분리해 로그/안정점수에서 사용한다.
-    val hrvRmssdScore: Double? = null,
     val hrvRmssdQuality: Double = 0.0,
     val hrvRmssdIbiCount: Int = 0,
-    val hrvFrequencyScore: Double? = null,
     val hrvFrequencyQuality: Double = 0.0,
     val hrvFrequencyIbiCount: Int = 0,
     val hrvFrequencyUsable: Boolean = false,
@@ -209,16 +207,10 @@ data class EvidenceScoringConfig(
     val rrEvidenceMinimumScaleBpm: Double = 0.50,
     val rrvEvidenceMinimumScaleSec: Double = 0.05,
     val hrEvidenceMinimumScaleBpm: Double = 2.0,
-    val hrvRmssdEvidenceMinimumScaleSec: Double = 0.01,
     val hrvLfHfEvidenceMinimumScaleLogRatio: Double = 0.15,
     val temperatureEvidenceMinimumScaleCelsius: Double = 0.05,
 
-    // Python analyzer와 같은 HRV 점수 구간. 개인 baseline 형성 방식은 변경하지 않는다.
-    // RMSSD는 baseline 130%부터 시작하고 약 173.33%에서 95점이 되도록 보정한다.
-    val hrvRmssdArousalStartMultiplier: Double = 1.30,
-    val hrvRmssdArousalTargetMultiplier: Double = 1.30 * (100.0 / 75.0),
-    val hrvRmssdFallbackStartSec: Double = 0.075,
-    val hrvRmssdFallbackTargetSec: Double = 0.100,
+    // LF/HF 각성점수의 개인 기준선 배수와 기본 범위.
     val hrvLfHfArousalStartMultiplier: Double = 3.00,
     val hrvLfHfArousalTargetMultiplier: Double = 4.00,
     val hrvLfHfFallbackStart: Double = 1.50,
@@ -240,10 +232,6 @@ data class EvidenceScoringConfig(
     val hrTrendEvidenceWeight: Double = 1.00,
     val temperatureBaselineEvidenceWeight: Double = 0.70,
     val temperatureTrendEvidenceWeight: Double = 0.30,
-
-    // HRV 내부 설계 비율. 사용 불가 구성요소는 점수 분모에서 제외하고 coverage/confidence를 낮춘다.
-    val hrvFrequencyEvidenceWeight: Double = 0.70,
-    val hrvRmssdEvidenceWeight: Double = 0.30,
 
     // 이전 domain evidence 경로 호환 설정. 새 최종 점수에는 사용하지 않는다.
     val movementArousalDomainWeight: Double = 0.20,
@@ -459,9 +447,6 @@ data class ArousalConfig(
     // 새 유효 IBI가 이 시간 동안 없으면 과거 HRV IBI buffer를 폐기한다.
     val hrvFreshnessTimeoutMillis: Long = 10 * 1000L,
 
-    // 임시 score 기준. 나중에는 개인 baseline 기반으로 바꾸는 게 좋음.
-    val hrvRmssdScoreThresholdMs: Double = 80.0,
-
     // HRV LF/HF
     /*
     hrvFrequencyWindowSeconds를 120초로 둔 이유는 LF 대역이 0.04Hz부터 시작해서 너무 짧은 창에서는 안정적으로 보기 어렵기 때문이야. 개발 초기에는 60초도 가능하지만, 가능하면 120초 이상이 낫다.
@@ -488,10 +473,6 @@ data class ArousalConfig(
     // 비정상적으로 큰 비율 또는 무한대는 사용하지 않는다.
     val hrvFrequencyMaxLfHfRatio: Double = 10.0,
 
-    // 기존 threshold 기반 HRV 디버깅 점수 구성 비율. 실제 최종 각성점수는 evidence 결합을 사용한다.
-    val hrvFrequencyScoreWeight: Double = 0.70,
-    val hrvRmssdScoreWeight: Double = 0.30,
-
     // IBI를 등간격 시계열로 바꿀 때 사용할 resampling rate
     // HRV에서는 보통 4Hz 정도를 많이 사용
     val hrvResampleRateHz: Double = 4.0,
@@ -506,8 +487,7 @@ data class ArousalConfig(
     // 개인 기준선이 아직 없을 때만 fallback 점수에 사용한다.
     val hrvLfHfScoreThreshold: Double = 2.0,
 
-    // HRV 구성요소별 순간 최고점 유지 시간.
-    val hrvRmssdScoreHoldMillis: Long = 90 * 1000L,
+    // LF/HF 순간 최고점 유지 시간.
     val hrvLfHfScoreHoldMillis: Long = 60 * 1000L,
 
     // RRV threshold 통과 점수 유지 시간. 개인 baseline이 없을 때는 2000ms를 사용한다.
@@ -1116,7 +1096,6 @@ data class HeartRateVariabilityResult(
     val rmssdMs: Double,
     val ibiCount: Int,
     val meanIbiSec: Double,
-    val score: Double,
     val qualityScore: Double,
     val log: String
 )
@@ -1178,13 +1157,6 @@ data class HrvFrequencyAssessment(
             ?.joinToString("|") { it.code }
 }
 
-private data class HrvCombinedScore(
-    val score: Double?,
-    val quality: Double,
-    val composition: String,
-    val log: String
-)
-
 private enum class EvidenceDirection {
     HIGHER_ONLY,
     LOWER_ONLY,
@@ -1203,14 +1175,6 @@ private data class BaselineEvidenceDetail(
     val signedDistance: Double?,
     val normalizedDistance: Double?,
     val reason: String?
-)
-
-private data class HrvEvidenceBundle(
-    val evidence: MetricEvidence,
-    val frequencyScore: Double?,
-    val rmssdScore: Double?,
-    val composition: String,
-    val log: String
 )
 
 private data class FinalArousalResult(
@@ -1418,7 +1382,6 @@ class PotchArousalCalculator(
     private val rrScoreHold = PeakScoreHold(config.rrScoreHoldMillis)
     private val rrvScoreHold = BinaryScoreHold(config.rrvScoreHoldMillis)
     private val hrScoreHold = PeakScoreHold(config.hrScoreHoldMillis)
-    private val hrvRmssdScoreHold = PeakScoreHold(config.hrvRmssdScoreHoldMillis)
     private val hrvLfHfScoreHold = PeakScoreHold(config.hrvLfHfScoreHoldMillis)
     private val temperatureScoreHold = BinaryScoreHold(config.skinTempScoreHoldMillis)
 
@@ -1650,16 +1613,6 @@ class PotchArousalCalculator(
             )
         }
         val hrvFrequencyResult = hrvFrequencyAssessment.candidate
-        val usableHrvFrequencyResult = hrvFrequencyResult
-            ?.takeIf { hrvFrequencyAssessment.usable }
-
-        // 기존 threshold 기반 결합값은 디버깅 호환용으로 남기되,
-        // 실제 HRV 각성점수는 lower-tail 개인 기준선 배수 구조를 사용한다.
-        val hrvCombinedScore = combineHrvScores(
-            frequencyResult = usableHrvFrequencyResult,
-            rmssdResult = hrvResult,
-            frequencyAssessment = hrvFrequencyAssessment
-        )
 
         val microEvidence = buildMicroEvidence(
             twitchDetected = imuAppendResult.twitchDetected,
@@ -1677,13 +1630,7 @@ class PotchArousalCalculator(
             heartRateEstimate = heartRateEstimate,
             nowMillis = nowMillis
         )
-        val hrvEvidenceBundle = buildHrvEvidence(
-            frequencyResult = usableHrvFrequencyResult,
-            rmssdResult = hrvResult,
-            assessment = hrvFrequencyAssessment,
-            nowMillis = nowMillis
-        )
-        val hrvEvidence = hrvEvidenceBundle.evidence
+        val hrvEvidence = buildHrvEvidence(hrvFrequencyAssessment, nowMillis)
         val temperatureEvidence = buildTemperatureEvidence(skinTempResult, nowMillis)
 
         val finalArousal = calculateFinalArousalResult(
@@ -1717,7 +1664,6 @@ class PotchArousalCalculator(
         val hrvCalculationStatus = buildHrvCalculationStatus(
             heartRateEstimate = heartRateEstimate,
             heartRateSignalStatus = heartRateSignalStatus,
-            timeDomainResult = hrvResult,
             frequencyAssessment = hrvFrequencyAssessment,
             isFresh = hrvIsFresh
         )
@@ -1779,18 +1725,13 @@ class PotchArousalCalculator(
             hrvHf = hrvFrequencyResult?.hfPower,
             hrvLfHf = hrvFrequencyResult?.lfHfRatio,
             hrvScore = hrvEvidence.score,
-            hrvQuality = (
-                    (hrvFrequencyResult?.qualityScore ?: 0.0) * 0.70 +
-                            (hrvResult?.qualityScore ?: 0.0) * 0.30
-                    ).coerceIn(0.0, 1.0),
+            hrvQuality = hrvEvidence.signalQuality,
             hrvIbiCount = maxOf(
                 hrvFrequencyAssessment.recentIbiCount,
                 hrvResult?.ibiCount ?: 0
             ),
-            hrvRmssdScore = hrvEvidenceBundle.rmssdScore?.times(100.0),
             hrvRmssdQuality = hrvResult?.qualityScore ?: 0.0,
             hrvRmssdIbiCount = hrvResult?.ibiCount ?: 0,
-            hrvFrequencyScore = hrvEvidenceBundle.frequencyScore?.times(100.0),
             hrvFrequencyQuality = hrvFrequencyResult?.qualityScore ?: 0.0,
             hrvFrequencyIbiCount = hrvFrequencyAssessment.recentIbiCount,
             hrvFrequencyUsable = hrvFrequencyAssessment.usable,
@@ -1808,8 +1749,8 @@ class PotchArousalCalculator(
             hrvFrequencyResampledCount = hrvFrequencyAssessment.resampledCount,
             hrvFrequencyPpgSignalQuality = hrvFrequencyAssessment.ppgSignalQuality,
             hrvFrequencyRespiratoryRateBpm = hrvFrequencyAssessment.respiratoryRateBpm,
-            hrvScoreComposition = hrvEvidenceBundle.composition,
-            hrvLog = hrvEvidenceBundle.log + "; candidate=" + hrvCombinedScore.log,
+            hrvScoreComposition = if (hrvEvidence.usable) "LF_HF_ONLY" else "NONE",
+            hrvLog = listOfNotNull(hrvEvidence.log, hrvFrequencyResult?.log).joinToString("; "),
             hrvCalculationStatus = hrvCalculationStatus,
 
             skinTemperatureCelsius = if (temperatureIsFresh) {
@@ -2014,7 +1955,6 @@ class PotchArousalCalculator(
     private fun buildHrvCalculationStatus(
         heartRateEstimate: HeartRateEstimate?,
         heartRateSignalStatus: MetricCalculationStatus,
-        timeDomainResult: HeartRateVariabilityResult?,
         frequencyAssessment: HrvFrequencyAssessment,
         isFresh: Boolean
     ): MetricCalculationStatus {
@@ -2028,22 +1968,7 @@ class PotchArousalCalculator(
             )
         }
 
-        if (frequencyAssessment.usable || timeDomainResult != null) {
-            val frequencyMessage = if (frequencyAssessment.usable) {
-                "LF/HF 사용 가능"
-            } else {
-                "LF/HF 사용 불가(${frequencyAssessment.rejectionCodeString ?: frequencyAssessment.status.message})"
-            }
-            val rmssdMessage = if (timeDomainResult != null) {
-                "RMSSD 사용 가능"
-            } else {
-                "RMSSD 사용 불가"
-            }
-            return MetricCalculationStatus(
-                state = MetricCalculationState.VALID,
-                message = "$frequencyMessage · $rmssdMessage · 설계 비율 LF/HF 70%, RMSSD 30% (사용 불가 증거 제외·confidence 감소)"
-            )
-        }
+        if (frequencyAssessment.usable) return frequencyAssessment.status
 
         if (currentSegmentIbiCount < config.hrvMinIbiCount) {
             if (heartRateEstimate == null &&
@@ -2051,7 +1976,7 @@ class PotchArousalCalculator(
             ) {
                 return MetricCalculationStatus(
                     state = MetricCalculationState.REJECTED,
-                    message = "PPG peak/IBI 추출 실패로 HRV 계산 불가: " +
+                    message = "심박 IBI 추출 실패로 LF/HF 계산 불가: " +
                             heartRateSignalStatus.message
                 )
             }
@@ -2313,136 +2238,56 @@ class PotchArousalCalculator(
 
     private fun Double?.orZero(): Double = this?.takeIf { it.isFinite() }?.coerceIn(0.0, 1.0) ?: 0.0
 
-    private fun buildPythonHrvBaselineEvidence(
-        metricType: BaselineMetricType,
-        value: Double?,
-        fallbackStart: Double,
-        fallbackTarget: Double,
-        personalStartMultiplier: Double,
-        personalTargetMultiplier: Double,
-        targetScore: Double,
-        fullAtTarget: Boolean
-    ): BaselineEvidenceDetail {
-        if (value == null || !value.isFinite() || value <= 0.0) {
-            return BaselineEvidenceDetail(
-                component = null,
-                source = "NONE",
-                center = null,
-                spread = null,
-                signedDistance = null,
-                normalizedDistance = null,
-                reason = "${metricType.name}_VALUE_INVALID"
-            )
-        }
-
-        val baseline = personalBaselines[metricType]
-            ?.takeIf { it.isUsable && it.center?.isFinite() == true && it.center > 0.0 }
-        val center = baseline?.center
-        val start = max(fallbackStart, center?.times(personalStartMultiplier) ?: fallbackStart)
-        val target = max(fallbackTarget, center?.times(personalTargetMultiplier) ?: fallbackTarget)
-        val score = ShiftedHillScorePolicy.score(
-            value = value,
-            start = start,
-            target = target,
-            targetScore = targetScore,
-            fullAtTarget = fullAtTarget
-        )
-        return BaselineEvidenceDetail(
-            component = EvidenceComponent(score = score),
-            source = if (baseline != null) "PERSONAL_PYTHON_HILL" else "FALLBACK_PYTHON_HILL",
-            center = center,
-            spread = baseline?.spread,
-            signedDistance = center?.let { value - it },
-            normalizedDistance = center?.let { value / it },
-            reason = if (baseline == null) "PERSONAL_BASELINE_UNAVAILABLE" else null
-        )
-    }
-
     private fun buildHrvEvidence(
-        frequencyResult: HrvFrequencyResult?,
-        rmssdResult: HeartRateVariabilityResult?,
         assessment: HrvFrequencyAssessment,
         nowMillis: Long
-    ): HrvEvidenceBundle {
-        val frequencyDetail = if (assessment.usable && frequencyResult != null) {
-            buildPythonHrvBaselineEvidence(
-                metricType = BaselineMetricType.HRV_LF_HF,
-                value = frequencyResult.lfHfRatio,
-                fallbackStart = config.evidenceScoring.hrvLfHfFallbackStart,
-                fallbackTarget = config.evidenceScoring.hrvLfHfFallbackTarget,
-                personalStartMultiplier = config.evidenceScoring.hrvLfHfArousalStartMultiplier,
-                personalTargetMultiplier = config.evidenceScoring.hrvLfHfArousalTargetMultiplier,
-                targetScore = config.evidenceScoring.hrvTargetScore,
+    ): MetricEvidence {
+        val frequency = assessment.candidate?.takeIf { assessment.usable }
+        val baseline = frequency?.let { personalBaselines[BaselineMetricType.HRV_LF_HF] }
+            ?.takeIf { it.isUsable && it.center?.isFinite() == true && it.center > 0.0 }
+        val center = baseline?.center
+        val ratio = frequency?.lfHfRatio
+        val settings = config.evidenceScoring
+        val instantScore = ratio?.let {
+            val start = max(
+                settings.hrvLfHfFallbackStart,
+                center?.times(settings.hrvLfHfArousalStartMultiplier) ?: settings.hrvLfHfFallbackStart
+            )
+            val target = max(
+                settings.hrvLfHfFallbackTarget,
+                center?.times(settings.hrvLfHfArousalTargetMultiplier) ?: settings.hrvLfHfFallbackTarget
+            )
+            ShiftedHillScorePolicy.score(
+                value = it,
+                start = start,
+                target = target,
+                targetScore = settings.hrvTargetScore,
                 fullAtTarget = true
             )
-        } else {
-            BaselineEvidenceDetail(
-                component = null,
-                source = "NONE",
-                center = null,
-                spread = null,
-                signedDistance = null,
-                normalizedDistance = null,
-                reason = assessment.rejectionCodeString ?: "LF_HF_UNAVAILABLE"
-            )
         }
-
-        val rmssdDetail = buildPythonHrvBaselineEvidence(
-            metricType = BaselineMetricType.HRV_RMSSD,
-            value = rmssdResult?.rmssdSec,
-            fallbackStart = config.evidenceScoring.hrvRmssdFallbackStartSec,
-            fallbackTarget = config.evidenceScoring.hrvRmssdFallbackTargetSec,
-            personalStartMultiplier = config.evidenceScoring.hrvRmssdArousalStartMultiplier,
-            personalTargetMultiplier = config.evidenceScoring.hrvRmssdArousalTargetMultiplier,
-            targetScore = config.evidenceScoring.hrvTargetScore,
-            fullAtTarget = false
-        )
-
-        val heldFrequencyScore = hrvLfHfScoreHold.update(
-            frequencyDetail.component?.score,
-            nowMillis
-        )
-        val heldRmssdScore = hrvRmssdScoreHold.update(
-            rmssdDetail.component?.score,
-            nowMillis
-        )
-        val combinedScore = if (heldFrequencyScore != null || heldRmssdScore != null) {
-            (heldFrequencyScore.orZero() * config.evidenceScoring.hrvFrequencyEvidenceWeight +
-                    heldRmssdScore.orZero() * config.evidenceScoring.hrvRmssdEvidenceWeight)
-                .coerceIn(0.0, 1.0)
-        } else {
-            null
+        val score = hrvLfHfScoreHold.update(instantScore, nowMillis)?.times(100.0)
+        val source = when {
+            frequency == null -> "NONE"
+            baseline == null -> "FALLBACK_PYTHON_HILL"
+            else -> "PERSONAL_PYTHON_HILL"
         }
-        val reasons = listOfNotNull(
-            frequencyDetail.reason,
-            rmssdDetail.reason
-        )
-        val evidence = MetricEvidence(
-            score = combinedScore?.times(100.0),
-            usable = combinedScore != null,
-            baselineSource = "LF_HF=${frequencyDetail.source};RMSSD=${rmssdDetail.source}",
-            baselineCenter = frequencyDetail.center,
-            baselineSpread = frequencyDetail.spread,
-            signedDistance = frequencyDetail.signedDistance,
-            normalizedDistance = frequencyDetail.normalizedDistance,
-            baselineScore = heldFrequencyScore?.times(100.0),
-            trendScore = heldRmssdScore?.times(100.0),
-            signalQuality = (
-                    (frequencyResult?.qualityScore ?: 0.0) * config.evidenceScoring.hrvFrequencyEvidenceWeight +
-                            (rmssdResult?.qualityScore ?: 0.0) * config.evidenceScoring.hrvRmssdEvidenceWeight
-                    ).coerceIn(0.0, 1.0),
-            reasons = reasons.takeIf { it.isNotEmpty() }?.joinToString("|"),
-            log = "HRV fixed score=${combinedScore?.let { "%.3f".format(it) } ?: "N/A"}, " +
-                    "LF/HF70=${heldFrequencyScore?.let { "%.3f".format(it) } ?: "N/A"}(hold=60s), " +
-                    "RMSSD30=${heldRmssdScore?.let { "%.3f".format(it) } ?: "N/A"}(hold=90s)"
-        )
-
-        return HrvEvidenceBundle(
-            evidence = evidence,
-            frequencyScore = heldFrequencyScore,
-            rmssdScore = heldRmssdScore,
-            composition = "LF_HF_70_RMSSD_30_FIXED",
-            log = evidence.log ?: "HRV evidence unavailable"
+        return MetricEvidence(
+            score = score,
+            usable = score != null,
+            baselineSource = "LF_HF=$source",
+            baselineCenter = center,
+            baselineSpread = baseline?.spread,
+            signedDistance = center?.let { ratio?.minus(it) },
+            normalizedDistance = center?.let { ratio?.div(it) },
+            baselineScore = score,
+            signalQuality = frequency?.qualityScore ?: 0.0,
+            reasons = when {
+                frequency == null -> assessment.rejectionCodeString ?: "LF_HF_UNAVAILABLE"
+                baseline == null -> "PERSONAL_BASELINE_UNAVAILABLE"
+                else -> null
+            },
+            log = "HRV LF/HF score=${formatScoreForLog(score)}, " +
+                    "hold=${config.hrvLfHfScoreHoldMillis / 1000}s"
         )
     }
 
@@ -2910,10 +2755,8 @@ class PotchArousalCalculator(
             hrvLfHf = null,
             hrvScore = null,
             hrvQuality = 0.0,
-            hrvRmssdScore = null,
             hrvRmssdQuality = 0.0,
             hrvRmssdIbiCount = 0,
-            hrvFrequencyScore = null,
             hrvFrequencyQuality = 0.0,
             hrvFrequencyIbiCount = 0,
             hrvFrequencyUsable = false,
@@ -3055,7 +2898,6 @@ class PotchArousalCalculator(
         rrScoreHold.reset()
         rrvScoreHold.reset()
         hrScoreHold.reset()
-        hrvRmssdScoreHold.reset()
         hrvLfHfScoreHold.reset()
         temperatureScoreHold.reset()
         lastState = ArousalState()
@@ -6339,7 +6181,7 @@ class PotchArousalCalculator(
      * IBI 기반 시간 영역 HRV RMSSD를 계산한다.
      *
      * PPG peak-to-peak interval에서 얻은 IBI 리스트의 연속 차이를 이용해
-     * RMSSD(ms)를 구하고 HRV score와 품질 점수를 함께 반환한다.
+     * RMSSD(ms)와 신호 품질을 기록 및 안정 구간 분석에 제공한다.
      */
     fun calculateHeartRateVariability(): HeartRateVariabilityResult? {
         // 공용 120초 buffer에서 RMSSD 전용 최근 60초만 선택한다.
@@ -6381,8 +6223,6 @@ class PotchArousalCalculator(
         val rmssdMs = rmssdSec * 1000.0
         val meanIbiSec = intervalsSec.average()
 
-        val score = scoreHrvRmssd(rmssdMs)
-
         val countScore =
             (cleanedIbis.size / 20.0).coerceIn(0.0, 1.0)
 
@@ -6398,7 +6238,6 @@ class PotchArousalCalculator(
             rmssdMs = rmssdMs,
             ibiCount = cleanedIbis.size,
             meanIbiSec = meanIbiSec,
-            score = score,
             qualityScore = qualityScore,
             log = "HRV: rmssd=${"%.1f".format(rmssdMs)}ms, ibi=${cleanedIbis.size}, q=${"%.2f".format(qualityScore)}"
         )
@@ -6464,22 +6303,6 @@ class PotchArousalCalculator(
         val cv = std / mean
 
         return (1.0 - cv).coerceIn(0.0, 1.0)
-    }
-
-    /**
-     * HRV RMSSD(ms)를 0~1 점수로 정규화한다.
-     *
-     * 현재는 임시 threshold 기반이며, 추후 개인 baseline 대비 점수로 바꾸는 것이 좋다.
-     */
-    private fun scoreHrvRmssd(
-        rmssdMs: Double
-    ): Double {
-        if (config.hrvRmssdScoreThresholdMs <= 0.0) {
-            return 0.0
-        }
-
-        return (rmssdMs / config.hrvRmssdScoreThresholdMs)
-            .coerceIn(0.0, 1.0)
     }
 
     /********************* //HRV from PPG IBI ********************/
@@ -6769,49 +6592,6 @@ class PotchArousalCalculator(
         return ibis.filter {
             it.endSamplePosition.isFinite() && it.endSamplePosition >= minSamplePosition
         }
-    }
-
-    private fun combineHrvScores(
-        frequencyResult: HrvFrequencyResult?,
-        rmssdResult: HeartRateVariabilityResult?,
-        frequencyAssessment: HrvFrequencyAssessment
-    ): HrvCombinedScore {
-        if (frequencyResult == null && rmssdResult == null) {
-            return HrvCombinedScore(
-                score = null,
-                quality = 0.0,
-                composition = "NONE",
-                log = "HRV score unavailable; LF/HF=${frequencyAssessment.rejectionCodeString ?: "N/A"}; RMSSD=N/A"
-            )
-        }
-
-        val frequencyPart =
-            (frequencyResult?.score ?: 0.0) * config.hrvFrequencyScoreWeight
-        val rmssdPart =
-            (rmssdResult?.score ?: 0.0) * config.hrvRmssdScoreWeight
-        val combinedScore = (frequencyPart + rmssdPart).coerceIn(0.0, 1.0)
-
-        val combinedQuality = (
-                (frequencyResult?.qualityScore ?: 0.0) * config.hrvFrequencyScoreWeight +
-                        (rmssdResult?.qualityScore ?: 0.0) * config.hrvRmssdScoreWeight
-                ).coerceIn(0.0, 1.0)
-
-        val composition = when {
-            frequencyResult != null && rmssdResult != null -> "LF_HF_70_RMSSD_30"
-            frequencyResult != null -> "LF_HF_70_ONLY_RMSSD_MISSING"
-            else -> "RMSSD_30_ONLY_LF_HF_REJECTED"
-        }
-        val rejection = frequencyAssessment.rejectionCodeString?.let { ", lfHfRejected=$it" } ?: ""
-        val log = "HRV combined: score=${"%.3f".format(combinedScore)}, q=${"%.3f".format(combinedQuality)}, " +
-                "composition=$composition, lfHf=${frequencyResult?.log ?: "N/A"}, " +
-                "rmssd=${rmssdResult?.log ?: "N/A"}$rejection"
-
-        return HrvCombinedScore(
-            score = combinedScore,
-            quality = combinedQuality,
-            composition = composition,
-            log = log
-        )
     }
 
     /**

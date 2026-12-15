@@ -1,7 +1,12 @@
 package com.leejang.sleeptandard.Potch
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.math.PI
+import kotlin.math.sin
 
 class ArousalScoringPolicyTest {
     @Test
@@ -63,6 +68,54 @@ class ArousalScoringPolicyTest {
         assertEquals(1.0, hold.update(true, 50_000L), 0.0)
         assertEquals(1.0, hold.update(false, 109_999L), 0.0)
         assertEquals(0.0, hold.update(false, 110_000L), 0.0)
+    }
+
+    @Test
+    fun hrvScoreUsesTheFullLfHfScore() {
+        val state = processV640Hrv(respiratoryRate = 12.0)
+
+        assertTrue(state.hrvFrequencyRejectionReasons, state.hrvFrequencyUsable)
+        assertTrue(requireNotNull(state.hrvRmssdMs) > 0.0)
+        assertEquals(100.0, requireNotNull(state.hrvScore), 1e-12)
+        assertEquals(25.0, state.finalWakeScore, 1e-12)
+    }
+
+    @Test
+    fun validRmssdCannotSupplyAnHrvScoreWhenLfHfIsRejected() {
+        val state = processV640Hrv(respiratoryRate = null)
+
+        assertTrue(requireNotNull(state.hrvRmssdMs) > 0.0)
+        assertTrue(requireNotNull(state.hrvLfHf) > 2.0)
+        assertFalse(state.hrvFrequencyUsable)
+        assertFalse(state.hrvEvidence.usable)
+        assertEquals(MetricCalculationState.REJECTED, state.hrvCalculationStatus.state)
+        assertNull(state.hrvScore)
+        assertEquals(0.0, state.finalWakeScore, 1e-12)
+    }
+
+    private fun processV640Hrv(respiratoryRate: Double?): ArousalState {
+        var elapsed = 0.0
+        val intervals = List(120) {
+            val duration = 1.0 + 0.15 * sin(2.0 * PI * 0.10 * elapsed) +
+                    0.11 * sin(2.0 * PI * 0.21 * elapsed)
+            elapsed += duration
+            IbiInterval(duration, (elapsed * 250.0).toLong(), endSamplePosition = elapsed * 250.0)
+        }
+        return PotchArousalCalculator().processV640Burst(
+            sensorData = SensorData(0L, 0, 0, 0, 0, 0, ByteArray(0), ByteArray(0)),
+            heartRateEstimate = HeartRateEstimate(
+                bpm = 60,
+                ibiIntervals = intervals,
+                peakCount = intervals.size + 1,
+                intervalCount = intervals.size,
+                averageIntervalSec = intervals.map { it.intervalSec }.average(),
+                qualityScore = 1.0,
+                source = HeartRateSource.ECG
+            ),
+            heartRateStatus = MetricCalculationStatus(state = MetricCalculationState.VALID),
+            analysisSegmentId = 0L,
+            respiration = V640RespirationInput(elapsed, respiratoryRate, 1.0, emptyList())
+        )
     }
 
     @Test

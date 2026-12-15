@@ -682,14 +682,14 @@ private fun ArousalSection(state: ArousalState) {
             baselineUnit = " bpm"
         )
         EvidenceDetailCard(
-            label = "5. HRV · LF/HF 70% + RMSSD 30%",
+            label = "5. HRV · LF/HF",
             currentValue = "LF/HF=${formatNullable(state.hrvLfHf, 3)} · " +
                     "RMSSD=${formatNullable(state.hrvRmssdMs, 1)} ms",
             evidence = state.hrvEvidence,
             baselineScale = 1.0,
             baselineUnit = " ratio",
             primaryComponentLabel = "LF/HF",
-            secondaryComponentLabel = "RMSSD"
+            secondaryComponentLabel = null
         )
         StatusLine("HRV 구성", state.hrvScoreComposition)
         StatusLine(
@@ -702,11 +702,6 @@ private fun ArousalSection(state: ArousalState) {
                 "제외 · ${state.hrvFrequencyRejectionReasons ?: state.hrvFrequencyStatus.message}"
             },
             if (state.hrvFrequencyUsable) Color(0xFF54E2A0) else Color(0xFFFFB35C)
-        )
-        StatusLine(
-            "HRV 구성요소 점수",
-            "LF/HF=${formatNullable(state.hrvFrequencyScore, 1)} · " +
-                    "RMSSD=${formatNullable(state.hrvRmssdScore, 1)}"
         )
 
         EvidenceDetailCard(
@@ -734,7 +729,7 @@ private fun EvidenceDetailCard(
     baselineScale: Double = 1.0,
     baselineUnit: String = "",
     primaryComponentLabel: String = "baseline",
-    secondaryComponentLabel: String = "trend"
+    secondaryComponentLabel: String? = "trend"
 ) {
     val scoreText = evidence.score?.let { "%.1f".format(it) } ?: "--"
     val centerText = evidence.baselineCenter?.takeIf { it.isFinite() }?.let {
@@ -772,8 +767,10 @@ private fun EvidenceDetailCard(
             StatusLine("기준선 거리", normalizedText)
             StatusLine(
                 "구성 점수",
-                "$primaryComponentLabel=${formatNullable(evidence.baselineScore, 1)} · " +
-                        "$secondaryComponentLabel=${formatNullable(evidence.trendScore, 1)}"
+                buildString {
+                    append("$primaryComponentLabel=${formatNullable(evidence.baselineScore, 1)}")
+                    secondaryComponentLabel?.let { append(" · $it=${formatNullable(evidence.trendScore, 1)}") }
+                }
             )
             StatusLine("signal quality", "%.3f".format(evidence.signalQuality))
             evidence.reasons?.let {
