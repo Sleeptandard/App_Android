@@ -253,7 +253,7 @@ class PotchBleForegroundService : Service() {
             val logger = PotchDataLogger(context)
             logger.finishClosedAlarmFiles(closed)
             if (finishedSensing) logger.stopBleAndSave("Potch sensing ended without a live connection")
-            store.removeFinished(closed.map { it.id }.toSet())
+            store.removeFinished(closed.filter { !it.usesBundle || PotchSessionBundles.finish(context, it) }.map { it.id }.toSet())
         }
 
         /**
@@ -628,7 +628,15 @@ class PotchBleForegroundService : Service() {
         // BLE raw byte를 SensorData로 파싱하고 안정점수 계산기로 전달한다.
         val processor = PotchDataProcessor(
             dataLogger = logger,
-            stabilityCalculator = stability
+            stabilityCalculator = stability,
+            onChargerConnected = {
+                serviceScope.launch {
+                    additionalSensing?.let {
+                        finishAdditionalSensing(this@PotchBleForegroundService, it.id, it.revision,
+                            immediate = true, reason = "charger_connected")
+                    }
+                }
+            }
         )
 
         // BLE 스캔/연결/notify 수신 담당
@@ -661,6 +669,7 @@ class PotchBleForegroundService : Service() {
             while (isActive) {
                 delay((nextTick - SystemClock.elapsedRealtime()).coerceAtLeast(1L))
                 processor.processV640Tick()
+                if (PotchServiceStateHolder.sensingState.value.hasAlarmRecording) manager.checkActiveStreaming()
                 val now = SystemClock.elapsedRealtime()
                 nextTick += 1_000L
                 if (nextTick <= now) nextTick = now + 1_000L
@@ -1070,6 +1079,10 @@ class PotchBleForegroundService : Service() {
         val store = AlarmLogSessionStore(this)
         val sessions = store.load()
         val tail = sessions.lastOrNull { it.isAdditionalSensing }
+        if (tail != null && dataProcessor?.isV640Charging() == true) {
+            finishAdditionalSensing(this, tail.id, tail.revision, immediate = true, reason = "charger_connected")
+            return
+        }
         if (tail?.id != additionalSensing?.id || tail?.revision != additionalSensing?.revision) {
             additionalDeadline?.cancel()
             additionalSensing?.let { PotchPostAlarmStopReceiver.cancel(this, it) }
@@ -1153,7 +1166,7 @@ class PotchBleForegroundService : Service() {
             PotchSessionEvents(this).finish(it, "sensing_ended")
             PotchPostAlarmStopReceiver.cancel(this, it)
         }
-        store.removeFinished(closed.map { it.id }.toSet())
+        store.removeFinished(closed.filter { !it.usesBundle || PotchSessionBundles.finish(this, it) }.map { it.id }.toSet())
     }
 
     private fun promoteToForeground(text: String) {

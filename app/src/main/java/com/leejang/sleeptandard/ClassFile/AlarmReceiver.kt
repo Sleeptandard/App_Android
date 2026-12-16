@@ -19,55 +19,15 @@ import android.os.VibratorManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.leejang.sleeptandard.AlarmRingActivity
-import com.leejang.sleeptandard.Potch.PotchDataLogger
+import com.leejang.sleeptandard.Potch.PotchDebugLog
 import com.leejang.sleeptandard.Potch.AlarmLogSessionStore
 import com.leejang.sleeptandard.Prefs.AlarmPreferences
 import com.leejang.sleeptandard.Potch.PotchSleepRecovery
 import com.leejang.sleeptandard.Potch.PotchSessionEvents
 import com.leejang.sleeptandard.R
-import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 private const val ALARM_CHANNEL_ID = "alarm_channel"
 private const val WTF_TAG = "WTF"
-
-private object AlarmRingFileLogger {
-    private const val LOG_DIRECTORY = "PotchLogs"
-
-    @Synchronized
-    fun writeNewAndExport(context: Context, ringTimeMillis: Long, alarmType: String) {
-        runCatching {
-            val directory = File(context.applicationContext.filesDir, LOG_DIRECTORY).apply {
-                mkdirs()
-            }
-            val fileTimestamp = SimpleDateFormat(
-                "yyyyMMdd_HHmmss_SSS",
-                Locale.KOREA
-            ).format(Date(ringTimeMillis))
-            val phoneTime = SimpleDateFormat(
-                "yyyy-MM-dd HH:mm:ss.SSS",
-                Locale.KOREA
-            ).format(Date(ringTimeMillis))
-            val logFile = File(directory, "alarm_ring_log_$fileTimestamp.txt")
-            logFile.writeText(
-                "$phoneTime : $alarmType\n",
-                Charsets.UTF_8
-            )
-
-            val exportedPaths = PotchDataLogger.exportInternalLogFilesToDownloads(
-                context = context.applicationContext,
-                fileNames = listOf(logFile.name)
-            )
-            check(exportedPaths.isNotEmpty()) {
-                "Downloads/PotchLogs 내보내기에 실패했습니다."
-            }
-        }.onFailure { error ->
-            Log.e(WTF_TAG, "알람 울림 TXT 로그 저장 실패: ${error.message}", error)
-        }
-    }
-}
 
 // 소리/진동을 Activity에서도 끌 수 있도록 전역으로 관리하는 객체
 object AlarmPlayer {
@@ -201,7 +161,7 @@ class AlarmReceiver : BroadcastReceiver() {
             events.monitor()
             saved
         } == true
-        if (!recorded) AlarmRingFileLogger.writeNewAndExport(context, actualRingTimeMillis, alarmType)
+        if (!recorded) PotchDebugLog(context).log("PotchAlarm", "event=alarm_rung_without_session type=$alarmType", timestamp = actualRingTimeMillis)
 
         // 2) 알람 채널 생성
         createAlarmChannel(context)

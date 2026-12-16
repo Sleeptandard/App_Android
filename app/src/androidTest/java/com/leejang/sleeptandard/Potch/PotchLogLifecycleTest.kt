@@ -12,15 +12,21 @@ import android.os.SystemClock
 import androidx.test.platform.app.InstrumentationRegistry
 import com.leejang.sleeptandard.ClassFile.PotchAlarmMonitorReceiver
 import com.leejang.sleeptandard.ClassFile.PotchPostAlarmStopReceiver
+import com.leejang.sleeptandard.ClassFile.User
 import com.leejang.sleeptandard.Prefs.AlarmPreferences
+import com.leejang.sleeptandard.Prefs.UserInfoPreferences
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Test
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
+import java.net.IDN
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.UUID
+import java.util.zip.ZipFile
 
 class PotchLogLifecycleTest {
     private lateinit var context: Context
@@ -45,6 +51,15 @@ class PotchLogLifecycleTest {
 
     private fun logger() = PotchDataLogger(context) { exported.add(it.name) }.also(loggers::add)
 
+    // Files created by the previous app version remain readable and can still finish recording.
+    private fun legacyScheduled(now: Long, target: Long): AlarmLogSession {
+        val row = JSONObject().put("id", "local-test-${UUID.randomUUID()}").put("alarmId", 1)
+            .put("target", target).put("started", now).put("phase", "SCHEDULED").put("serverId", JSONObject.NULL)
+        check(context.getSharedPreferences("alarm_log_sessions", Context.MODE_PRIVATE).edit()
+            .putString("sessions", JSONArray().put(row).toString()).commit())
+        return AlarmLogSessionStore(context).load().single()
+    }
+
     @After fun cleanUp() {
         loggers.forEach { it.closeHandlesForRecovery() }
         preferences.forEach { it.edit().clear().commit() }
@@ -56,14 +71,15 @@ class PotchLogLifecycleTest {
         val logger = logger()
         logger.startBleLogging()
         logger.logRawPacket(2_000L, packet)
-        assertNotNull(logger.getWorkingDebugLogPath())
+        assertNull(logger.getWorkingDebugLogPath())
+        assertTrue(File(directory, "diagnostics/ble_diagnostics.log").isFile)
         assertNull(logger.getWorkingLogPath())
         assertNull(logger.getWorkingStabilityEpisodeLogPath())
     }
 
     @Test fun deletingSelectedLogsPreservesActiveFilesAndUnselectedLogs() {
         val now = System.currentTimeMillis()
-        val active = AlarmLogSessionStore(context).schedule(1, now + 60_000L, now, connected = false)
+        val active = legacyScheduled(now, now + 60_000L)
         val logger = logger()
         logger.syncAlarmFiles(listOf(active), now)
         logger.startBleLogging()
@@ -132,6 +148,7 @@ class PotchLogLifecycleTest {
 
     @Test fun bleIdentitySurvivesLoggerRecreation() {
         val first = logger()
+        first.syncAlarmFiles(listOf(session), session.startedAtMillis)
         first.startBleLogging()
         val path = first.getWorkingDebugLogPath()
         first.closeHandlesForRecovery()
@@ -143,6 +160,7 @@ class PotchLogLifecycleTest {
 
     @Test fun processExitIsWrittenOnceToThePreviousDebugLogBeforeResuming() {
         val original = logger()
+        original.syncAlarmFiles(listOf(session), session.startedAtMillis)
         original.startBleLogging()
         val file = File(requireNotNull(original.getWorkingDebugLogPath()))
         val previousPid = 5123
@@ -183,6 +201,7 @@ class PotchLogLifecycleTest {
 
     @Test fun onlyAUserStopOfThePreviousSleepOwnerBlocksAutomaticRecovery() {
         val original = logger()
+        original.syncAlarmFiles(listOf(session), session.startedAtMillis)
         original.startBleLogging()
         val prefs = context.getSharedPreferences("potch_log_files", Context.MODE_PRIVATE)
         assertTrue(prefs.edit()
@@ -208,7 +227,7 @@ class PotchLogLifecycleTest {
         debug.connectionEvent("companion_presence", "state=appeared", "early", session = session)
         assertNull(debug.path())
 
-        debug.start()
+        debug.start(legacyRecording = true)
         debug.associateSession(session.id)
         val flow = "recovery-1"
         val firstGatt = "gatt-1"
@@ -230,7 +249,7 @@ class PotchLogLifecycleTest {
     @Test fun sessionMetadataAndStabilityIdentitySurviveRecreation() {
         val store = AlarmLogSessionStore(context)
         val now = System.currentTimeMillis()
-        val local = store.schedule(1, now + 3_600_000L, now, connected = false)
+        val local = legacyScheduled(now, now + 3_600_000L)
         val serverId = UUID.randomUUID().toString()
         val active = store.bindServerSession(local.id, serverId).single()
         assertEquals(local.id, active.id)
@@ -332,14 +351,18 @@ class PotchLogLifecycleTest {
         try {
             instrumentation.runOnMainSync {
                 alarmPrefs.saveAlarm(alarm, target)
-                store.schedule(alarm.id, target, now, connected = false)
+                // Model a running alarm so the no-packet bundle survives the short-session quarantine.
+                val scheduled = store.schedule(alarm.id, target, now - 15_000L, connected = false)
+                PotchSessionEvents(app).alarmSet(scheduled, "", false)
                 PotchAlarmMonitorReceiver.startMonitoring(app, alarm.id, target)
             }
             await("Scheduled alarm service should post a foreground notification") { notification() != null }
             assertTrue(notification()?.actions.isNullOrEmpty())
-            await("Scheduled alarm service should open its debug log") { PotchDebugLog(app).path() != null }
-            val debugFile = File(requireNotNull(PotchDebugLog(app).path()))
             val sessionId = store.load().single().id
+            await("Scheduled alarm service should open its debug log") {
+                PotchSessionBundles.workingFile(sessionId, "debug.log") != null
+            }
+            val debugFile = requireNotNull(PotchSessionBundles.workingFile(sessionId, "debug.log"))
             instrumentation.runOnMainSync {
                 PotchBleForegroundService.requestStopAlarmMonitoring(app, target)
                 alarmPrefs.clearAlarm()
@@ -542,7 +565,7 @@ class PotchLogLifecycleTest {
         val events = PotchSessionEvents(context) { name, update -> exports.add(name to update) }
         val store = AlarmLogSessionStore(context)
         val now = System.currentTimeMillis()
-        val scheduled = store.schedule(1, now + 60_000, now, connected = false)
+        val scheduled = legacyScheduled(now, now + 60_000)
         events.alarmSet(scheduled, "sound,\"name\"", true)
         events.windowOpened(scheduled, now + 1_000)
         events.windowOpened(scheduled, now + 1_100)
@@ -578,7 +601,7 @@ class PotchLogLifecycleTest {
     @Test fun eventCsvResumesAfterATruncatedRowAndDoesNotDuplicateItsTerminalEvent() {
         val events = PotchSessionEvents(context) { _, _ -> }
         val now = System.currentTimeMillis()
-        val session = AlarmLogSessionStore(context).schedule(1, now + 60_000, now, connected = false)
+        val session = legacyScheduled(now, now + 60_000)
         events.alarmSet(session, "", false)
         val csv = File(File(directory, "PotchLogs"), requireNotNull(events.activeFilename(session.id)))
         val prefs = context.getSharedPreferences("potch_session_events", Context.MODE_PRIVATE)
@@ -597,6 +620,109 @@ class PotchLogLifecycleTest {
         assertEquals(1, rows.count { ",SESSION_RECOVERED," in it })
         assertEquals(1, rows.count { ",SESSION_END," in it })
         assertFalse(rows.any { "interrupted row" in it })
+    }
+
+    @Test fun v2SessionPackagesOneZipWithPreciseScoreAndFeedback() {
+        check(PotchSessionBundles.settings(context).edit()
+            .putBoolean("research", true).putString("subject", "old-code").commit())
+        val userPrefs = UserInfoPreferences(context)
+        userPrefs.saveUserInfo(User(nickname = "수면 연구"))
+        val now = System.currentTimeMillis()
+        val store = AlarmLogSessionStore(context)
+        val events = PotchSessionEvents(context)
+        val session = store.schedule(1, now + 60_000L, now, connected = true)
+        events.alarmSet(session, "", true)
+        userPrefs.saveUserInfo(User(nickname = "New Name"))
+        assertFalse(events.snapshot(session, now + 900L))
+        val logger = logger()
+        logger.syncAlarmFiles(listOf(session), now)
+        val processor = PotchDataProcessor(dataLogger = logger, elapsedRealtime = { 0L })
+        processor.processIncomingData(sensorPacket(0x6E, 163))
+        processor.processV640Tick()
+        val frame = requireNotNull(processor.state.value.v640Frame)
+        logger.logDpAndScores(now + 1_000L, ArousalState(finalWakeScore = 138.0), frame)
+        events.windowOpened(session, now + 1_000L)
+        assertTrue(events.snapshot(session, now + 1_000L))
+        assertEquals(session.id, store.ring(1, session.targetTimeMillis))
+        assertTrue(events.ring(session.id, true, now + 2_000L, 138.0))
+        val closed = requireNotNull(store.dismiss(session.id, connected = false))
+        events.dismissed(closed, now + 3_000L)
+        logger.syncAlarmFiles(listOf(closed), now + 3_000L)
+        assertTrue(PotchSessionBundles.finish(context, closed))
+        store.removeFinished(setOf(session.id))
+        events.feedback(session.id, 4)
+
+        val entry = PotchSessionBundles.list(context).single()
+        val zip = File(directory, "test.zip")
+        assertTrue(PotchSessionBundles.writeZip(context, entry.name, zip))
+        ZipFile(zip).use { archive ->
+            val folder = entry.name.removeSuffix(".zip")
+            val entries = archive.entries().toList().map { it.name }
+            assertEquals(setOf("manifest.json", "events.csv", "raw.bin", "features_1hz.csv").map { "$folder/$it" }.toSet(),
+                entries.filterNot { it.endsWith("/debug.log") }.toSet())
+            fun read(name: String) = archive.getInputStream(archive.getEntry("$folder/$name")).bufferedReader().use { it.readText() }
+            val manifest = JSONObject(read("manifest.json"))
+            val subject = manifest.getString("subject_id")
+            assertEquals("수면-연구", IDN.toUnicode(subject))
+            assertTrue(folder.endsWith("_${subject}_and_${session.id.take(6)}"))
+            assertEquals(session.id, manifest.getString("session_id"))
+            assertEquals(60, manifest.getJSONObject("algorithm").getInt("grace_duration_s"))
+            assertEquals(4, manifest.getJSONObject("outcome").getInt("wake_freshness_1to5"))
+            val csv = read("events.csv")
+            assertFalse(csv.contains('\r'))
+            assertEquals(1, csv.lineSequence().count { ",RAW_STARTED," in it })
+            val window = csv.lineSequence().single { ",WINDOW_OPENED," in it }.split(',')
+            assertEquals("80.00", window[7])
+            assertEquals("0.0000", window[24])
+            val trigger = csv.lineSequence().single { ",SMART_WAKE_TRIGGERED," in it }.split(',')
+            assertEquals("138.00", trigger[6])
+            assertTrue(trigger.subList(8, 16).all(String::isEmpty))
+            val features = read("features_1hz.csv").trimEnd().lineSequence().last().split(',')
+            assertEquals(65, features.size)
+            assertEquals("android_pre_aic", features[50])
+            assertEquals("138.0", features[51])
+            assertTrue(features.subList(52, 60).all(String::isEmpty))
+        }
+    }
+
+    @Test fun v2SubjectUsesTheSavedNicknameAndFallsBackAfterLogout() {
+        val userPrefs = UserInfoPreferences(context)
+        userPrefs.saveUserInfo(User(nickname = "  Sleep Lab 2 "))
+        assertEquals("sleep-lab-2", PotchSessionBundles.subjectId(context))
+        userPrefs.clearUserInfo()
+        assertEquals("unassigned", PotchSessionBundles.subjectId(context))
+    }
+
+    @Test fun interruptedV2SessionUsesLastCompletePacketAndClosesOnce() {
+        val id = UUID.randomUUID().toString()
+        val folder = File(directory, "SleepSessions/20261216_010000_test_and_${id.take(6)}").apply { mkdirs() }
+        val start = 1_800_000_000_000L
+        val lastPacket = start + 20_500
+        val events = File(folder, "events.csv").apply {
+            writeText(POTCH_EVENT_HEADER + "$start,2026-12-16 01:00:00.000,0.000,EVENT,SESSION_START,android_pre_aic\n" +
+                "${start + 9_000},2026-12-16 01:00:09.000,9.000,EVENT,BLE_DISCONNECTED,android_pre_aic\npartial")
+        }
+        val raw = File(folder, "raw.bin")
+        PotchV640RawLog.prepareForAppend(raw)
+        raw.appendBytes(requireNotNull(PotchV640RawLog.encodeRecord(lastPacket, sensorPacket(0x6E, 163))))
+        raw.appendBytes(ByteArray(3))
+        val manifestFile = File(folder, "manifest.json")
+        manifestFile.writeText(JSONObject().put("session_id", id).put("status", "active")
+            .put("files", JSONObject().put("raw", "raw.bin"))
+            .put("timing", JSONObject().put("start_ts_ms", start).put("timezone", "+09:00"))
+            .put("outcome", JSONObject()).toString())
+
+        PotchSessionBundles.recoverInterrupted(context)
+        PotchSessionBundles.recoverInterrupted(context)
+        val manifest = JSONObject(manifestFile.readText())
+        assertEquals("recovered", manifest.getString("status"))
+        assertEquals(lastPacket, manifest.getJSONObject("timing").getLong("end_ts_ms"))
+        assertEquals(1, manifest.getJSONObject("outcome").getInt("ble_drops"))
+        assertEquals(181L, raw.length())
+        assertFalse(events.readText().contains("partial"))
+        val firstPacket = events.readLines().single { ",RAW_STARTED," in it }
+        assertTrue(firstPacket.endsWith("paired_bin=raw.bin;first_pkt_delay_ms=20500"))
+        assertEquals(1, events.readLines().count { ",SESSION_RECOVERED," in it })
     }
 
     private fun sensorPacket(type: Int, size: Int, sequence: Int = 0): ByteArray {

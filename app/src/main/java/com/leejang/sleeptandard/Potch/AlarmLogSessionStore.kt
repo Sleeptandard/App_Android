@@ -12,8 +12,18 @@ class AlarmLogSessionStore(context: Context) {
     fun load(): List<AlarmLogSession> = synchronized(lock) { read() }
 
     fun schedule(alarmId: Int, target: Long, now: Long, connected: Boolean): AlarmLogSession =
-        update { AlarmLogSessionPolicy.schedule(it, alarmId, target, now, "local-${UUID.randomUUID()}", connected) }
+        update {
+            AlarmLogSessionPolicy.schedule(it, alarmId, target, now, UUID.randomUUID().toString(), connected, processId)
+        }
             .last { it.phase == AlarmLogPhase.SCHEDULED }
+
+    internal fun discardInterruptedRecordings(): Boolean = synchronized(lock) {
+        val saved = read(includeInterrupted = true)
+        val current = saved.filter(::belongsToCurrentProcess)
+        if (current == saved) return@synchronized false
+        update { current }
+        true
+    }
 
     fun bindServerSession(id: String, serverSessionId: String) = update { sessions ->
         sessions.map {
@@ -61,13 +71,14 @@ class AlarmLogSessionStore(context: Context) {
                     .put("target", it.targetTimeMillis).put("started", it.startedAtMillis)
                     .put("phase", it.phase.name).put("rawStop", it.rawStopAtMillis)
                     .put("stabilityStop", it.stabilityStopAtMillis).put("alarmSetAt", it.alarmSetAtMillis)
-                    .put("revision", it.revision).put("serverId", it.serverSessionId ?: JSONObject.NULL))
+                    .put("revision", it.revision).put("serverId", it.serverSessionId ?: JSONObject.NULL)
+                    .put("recordingProcess", it.recordingProcess ?: JSONObject.NULL))
             }
             check(preferences.edit().putString("sessions", array.toString()).commit())
             next
         }
 
-    private fun read(): List<AlarmLogSession> {
+    private fun read(includeInterrupted: Boolean = false): List<AlarmLogSession> {
         val array = JSONArray(preferences.getString("sessions", "[]") ?: "[]")
         return (0 until array.length()).map { index ->
             val row = array.getJSONObject(index)
@@ -75,9 +86,16 @@ class AlarmLogSessionStore(context: Context) {
             AlarmLogSession(id, row.getInt("alarmId"), row.getLong("target"),
                 row.getLong("started"), AlarmLogPhase.valueOf(row.getString("phase")),
                 row.optLong("rawStop"), row.optLong("stabilityStop"), row.optLong("alarmSetAt", row.getLong("started")),
-                row.optLong("revision"), if (!row.has("serverId")) id else row.takeUnless { it.isNull("serverId") }?.getString("serverId"))
-        }
+                row.optLong("revision"), if (!row.has("serverId")) id else row.takeUnless { it.isNull("serverId") }?.getString("serverId"),
+                row.takeUnless { it.isNull("recordingProcess") }?.getString("recordingProcess"))
+        }.filter { includeInterrupted || belongsToCurrentProcess(it) }
     }
 
-    companion object { private val lock = Any() }
+    private fun belongsToCurrentProcess(session: AlarmLogSession): Boolean =
+        session.recordingProcess == null || session.recordingProcess == processId
+
+    companion object {
+        private val lock = Any()
+        private val processId = UUID.randomUUID().toString()
+    }
 }

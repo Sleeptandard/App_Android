@@ -25,7 +25,7 @@ internal object PotchV640RawLog {
     }
 
     /** Restore the header after an interrupted first write, or remove just the incomplete final record. */
-    fun prepareForAppend(file: File) {
+    fun prepareForAppend(file: File): Long? {
         val length = file.length()
         if (length < HEADER_SIZE) {
             val prefix = if (file.exists()) file.readBytes() else ByteArray(0)
@@ -33,9 +33,10 @@ internal object PotchV640RawLog {
                 throw IOException("Invalid P640 file header")
             }
             file.writeBytes(header)
-            return
+            return null
         }
 
+        var lastTimestamp: Long? = null
         val completeEnd = DataInputStream(file.inputStream().buffered()).use { input ->
             val fileHeader = ByteArray(HEADER_SIZE).also(input::readFully)
             if (!fileHeader.contentEquals(header)) throw IOException("Unsupported P640 file header")
@@ -43,7 +44,7 @@ internal object PotchV640RawLog {
             var end = HEADER_SIZE.toLong()
             val payload = ByteArray(PotchV640Packet.MAX_ACTIVE_PACKET_SIZE)
             while (length - end >= RECORD_HEADER_SIZE) {
-                input.readLong() // Timestamp has a fixed width and is kept verbatim.
+                val timestamp = java.lang.Long.reverseBytes(input.readLong())
                 val size = input.readUnsignedByte() or (input.readUnsignedByte() shl 8)
                 if (!PotchV640Packet.isActivePacketSize(size)) throw IOException("Invalid P640 payload size: $size")
                 val next = end + RECORD_HEADER_SIZE + size
@@ -51,9 +52,11 @@ internal object PotchV640RawLog {
                 input.readFully(payload, 0, size)
                 if (!PotchV640Packet.isActivePacket(payload, size)) throw IOException("Invalid P640 packet header at $end")
                 end = next
+                lastTimestamp = timestamp
             }
             end
         }
         if (completeEnd != length) RandomAccessFile(file, "rw").use { it.setLength(completeEnd) }
+        return lastTimestamp
     }
 }

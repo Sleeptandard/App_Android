@@ -59,16 +59,16 @@ class AlarmLogSessionPolicyTest {
         assertFalse(AlarmLogSessionPolicy.canRecover(dismissed.close(900_300), 900_400, null, false))
     }
 
-    @Test fun dismissalStopsStabilityNowAndRawExactlyFiveMinutesLater() {
+    @Test fun dismissalStopsStabilityNowAndRawExactlySixtySecondsLater() {
         val ringing = AlarmLogSessionPolicy.ring(scheduled(), 7, 900_000L)
         val stopped = AlarmLogSessionPolicy.dismiss(ringing, "a", 910_000L).single()
         assertFalse(stopped.recordsStability)
         assertEquals(910_000L, stopped.stabilityStopAtMillis)
-        assertTrue(stopped.recordsRaw(1_209_999L))
-        assertFalse(stopped.recordsRaw(1_210_000L))
+        assertTrue(stopped.recordsRaw(969_999L))
+        assertFalse(stopped.recordsRaw(970_000L))
     }
 
-    @Test fun duplicateDismissDoesNotExtendFiveMinuteDeadline() {
+    @Test fun duplicateDismissDoesNotExtendSixtySecondDeadline() {
         val ringing = AlarmLogSessionPolicy.ring(scheduled(), 7, 900_000L)
         val stopped = AlarmLogSessionPolicy.dismiss(ringing, "a", 910_000L)
         assertEquals(stopped, AlarmLogSessionPolicy.dismiss(stopped, "a", 950_000L))
@@ -79,7 +79,7 @@ class AlarmLogSessionPolicyTest {
         val next = AlarmLogSessionPolicy.schedule(tail, 7, 2_000_000L, 920_000L, "b", connected = true)
         assertEquals("b", next.single { it.recordsRaw(930_000L) }.id)
         assertEquals(AlarmLogPhase.CLOSED, next.first().phase)
-        assertEquals(next, AlarmLogSessionPolicy.finishAdditional(next, "a", tail.single().revision, 1_210_000L, false))
+        assertEquals(next, AlarmLogSessionPolicy.finishAdditional(next, "a", tail.single().revision, 970_000L, false))
     }
 
     @Test fun newAlarmAfterCancellationCreatesNewFiles() {
@@ -111,20 +111,20 @@ class AlarmLogSessionPolicyTest {
         assertEquals(scheduled(), AlarmLogSessionPolicy.finishAdditional(scheduled(), "a", 0, Long.MAX_VALUE, true))
     }
 
-    @Test fun rearmingWithinFiveMinutesResumesSameFilesAndIgnoresPreviousDeadline() {
+    @Test fun rearmingWithinSixtySecondsResumesSameFilesAndIgnoresPreviousDeadline() {
         val firstTail = AlarmLogSessionPolicy.cancel(scheduled(), 900_000L, 2_000L, connected = true).single()
         assertTrue(firstTail.recordsStability)
-        assertTrue(firstTail.recordsRaw(301_999L))
-        val resumed = AlarmLogSessionPolicy.schedule(listOf(firstTail), 7, 950_000L, 301_999L, "b", connected = true)
+        assertTrue(firstTail.recordsRaw(61_999L))
+        val resumed = AlarmLogSessionPolicy.schedule(listOf(firstTail), 7, 950_000L, 61_999L, "b", connected = true)
         assertEquals("a", resumed.single().id)
         assertEquals(start, resumed.single().alarmSetAtMillis)
         assertEquals(AlarmLogPhase.SCHEDULED, resumed.single().phase)
-        val nextTail = AlarmLogSessionPolicy.cancel(resumed, 950_000L, 302_100L, connected = true)
-        assertEquals(nextTail, AlarmLogSessionPolicy.finishAdditional(nextTail, "a", firstTail.revision, 302_200L, true))
+        val nextTail = AlarmLogSessionPolicy.cancel(resumed, 950_000L, 62_100L, connected = true)
+        assertEquals(nextTail, AlarmLogSessionPolicy.finishAdditional(nextTail, "a", firstTail.revision, 62_200L, true))
         val revision = nextTail.single().revision
-        assertEquals(nextTail, AlarmLogSessionPolicy.finishAdditional(nextTail, "a", revision, 602_099L, false))
+        assertEquals(nextTail, AlarmLogSessionPolicy.finishAdditional(nextTail, "a", revision, 122_099L, false))
         assertEquals(AlarmLogPhase.CLOSED,
-            AlarmLogSessionPolicy.finishAdditional(nextTail, "a", revision, 602_100L, false).single().phase)
+            AlarmLogSessionPolicy.finishAdditional(nextTail, "a", revision, 122_100L, false).single().phase)
     }
 
     @Test fun deadlineOrImmediateStopOrMissingConnectionPreventsResume() {
@@ -133,6 +133,6 @@ class AlarmLogSessionPolicyTest {
         assertEquals(3_000L, ended.single().rawStopAtMillis)
         assertEquals("b", AlarmLogSessionPolicy.schedule(ended, 7, 950_000L, 4_000L, "b", connected = true).last().id)
         assertEquals("b", AlarmLogSessionPolicy.schedule(tail, 7, 950_000L, 4_000L, "b").last().id)
-        assertEquals("b", AlarmLogSessionPolicy.schedule(tail, 7, 950_000L, 302_000L, "b", connected = true).last().id)
+        assertEquals("b", AlarmLogSessionPolicy.schedule(tail, 7, 950_000L, 62_000L, "b", connected = true).last().id)
     }
 }

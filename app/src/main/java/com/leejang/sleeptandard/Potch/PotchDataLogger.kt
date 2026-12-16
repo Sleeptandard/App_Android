@@ -82,7 +82,7 @@ class PotchDataLogger(context: Context, private val closedFileExporter: ((File) 
         private set
 
     @Synchronized
-    fun startBleLogging() = debugLog.start()
+    fun startBleLogging() = debugLog.start(legacyRecording = rawSessions.values.any { !it.session.usesBundle })
 
     private fun logDirectory() = File(appContext.filesDir, INTERNAL_LOG_DIR_NAME).apply { mkdirs() }
 
@@ -91,6 +91,10 @@ class PotchDataLogger(context: Context, private val closedFileExporter: ((File) 
 
     private fun openStability(session: AlarmLogSession) {
         stabilityLogSession = session
+        if (session.usesBundle) {
+            workingStabilityEpisodeFile = null
+            return
+        }
         workingStabilityEpisodeFile = alarmFile(session, "potch_stability_episode_log", "csv")
         check(preferences.edit().putString("stability_id", session.id).commit())
         stabilityRows.clear()
@@ -102,8 +106,10 @@ class PotchDataLogger(context: Context, private val closedFileExporter: ((File) 
             }
             return
         }
-        workingStabilityEpisodeFile?.writeText(
-            UTF8_BOM + listOf(
+        workingStabilityEpisodeFile?.writeText(UTF8_BOM + stabilityHeader, Charsets.UTF_8)
+    }
+
+    private val stabilityHeader get() = listOf(
                 "logged_at",
                 "sleep_session_id",
                 "episode_id",
@@ -210,11 +216,7 @@ class PotchDataLogger(context: Context, private val closedFileExporter: ((File) 
                 "temperature_baseline_candidate_count",
                 "temperature_baseline_confidence",
                 "temperature_baseline_distribution_version"
-            ).joinToString(",") + "\n",
-            Charsets.UTF_8
-        )
-
-    }
+            ).joinToString(",") + "\n"
 
     /** Called only for alarm lifecycle changes, never for BLE reconnect or monitoring start. */
     @Synchronized
@@ -224,6 +226,7 @@ class PotchDataLogger(context: Context, private val closedFileExporter: ((File) 
         for (id in stopped) {
             val current = rawSessions.remove(id) ?: continue
             val finalSession = sessions.find { it.id == id } ?: current.session
+            if (finalSession.usesBundle) continue
             finishRawFiles(finalSession, current.outputs)
             finishAlarmCsvFiles(current.session, current.csvOutputs)
         }
@@ -241,6 +244,7 @@ class PotchDataLogger(context: Context, private val closedFileExporter: ((File) 
         }
         // Closed/expired sessions may have been restored with no in-memory file handles.
         sessions.forEach { session ->
+            if (session.usesBundle) return@forEach
             if (!session.recordsRaw(nowMillis) && session.id !in stopped) {
                 finishRawFiles(session)
                 finishAlarmCsvFiles(session)
@@ -252,6 +256,7 @@ class PotchDataLogger(context: Context, private val closedFileExporter: ((File) 
     /** Finalizes persisted files when there is no live BLE service or writer. */
     fun finishClosedAlarmFiles(sessions: List<AlarmLogSession>) {
         for (session in sessions) {
+            if (session.usesBundle) continue
             finishRawFiles(session)
             finishAlarmCsvFiles(session)
             exportClosed(alarmFile(session, "potch_stability_episode_log", "csv"))
@@ -297,6 +302,16 @@ class PotchDataLogger(context: Context, private val closedFileExporter: ((File) 
     @Synchronized
     internal fun logV640RawPacket(phoneTimeMillis: Long, rawPacket: ByteArray) {
         if (rawSessions.isEmpty()) return
+        for (entry in rawSessions.values) {
+            val session = entry.session
+            if (!session.usesBundle || !session.recordsRaw(phoneTimeMillis)) continue
+            runCatching {
+                if (PotchSessionBundles.raw(session.id, phoneTimeMillis, rawPacket, PotchServiceStateHolder.bleState.value.deviceName)) {
+                    sessionEvents.rawStarted(session, "raw.bin", phoneTimeMillis)
+                }
+            }.onFailure { logDebug("PotchDataLogger", "raw.bin write failed: ${it.message}", "E") }
+        }
+        if (rawSessions.values.none { !it.session.usesBundle }) return
         val record = PotchV640RawLog.encodeRecord(phoneTimeMillis, rawPacket) ?: return
         writeRawRecord(phoneTimeMillis, RawFormat.V640, record)
     }
@@ -305,6 +320,14 @@ class PotchDataLogger(context: Context, private val closedFileExporter: ((File) 
     internal fun logDpAndScores(phoneTimeMillis: Long, state: ArousalState, frame: V640DpFrame? = null, imuSampleCount: Int = 0) {
         for (raw in rawSessions.values) {
             if (!raw.session.recordsRaw(phoneTimeMillis)) continue
+            if (raw.session.usesBundle) {
+                if (frame != null) {
+                    sessionEvents.measurements(raw.session.id, phoneTimeMillis, frame, state.finalWakeScore, imuSampleCount)
+                    runCatching { PotchSessionBundles.features(raw.session.id, phoneTimeMillis, frame, state) }
+                        .onFailure { logDebug("PotchDataLogger", "features_1hz.csv write failed: ${it.message}", "E") }
+                }
+                continue
+            }
             sessionEvents.measurements(raw.session.id, phoneTimeMillis, frame, state.finalWakeScore, imuSampleCount)
             // An alarm already in progress at upgrade keeps its original CSVs until it finishes.
             val hasLegacyCsv = legacyAlarmCsvFormats.any { preferences.contains(it.preferenceKey(raw.session.id)) }
@@ -360,7 +383,7 @@ class PotchDataLogger(context: Context, private val closedFileExporter: ((File) 
 
     private fun writeRawRecord(phoneTimeMillis: Long, format: RawFormat, record: ByteArray) {
         for (raw in rawSessions.values) {
-            if (!raw.session.recordsRaw(phoneTimeMillis)) continue
+            if (raw.session.usesBundle || !raw.session.recordsRaw(phoneTimeMillis)) continue
             runCatching {
                 // The first packet determines which format this alarm needs.
                 val firstWrite = format !in raw.outputs
@@ -438,7 +461,7 @@ class PotchDataLogger(context: Context, private val closedFileExporter: ((File) 
         appendCsv(
             workingStabilityEpisodeFile,
             phoneTime(System.currentTimeMillis()),
-            candidate.sleepSessionId,
+            if (session.usesBundle) session.id else candidate.sleepSessionId,
             candidate.episodeId,
             record.detectedIndex,
             record.detectedEpisodeCount,
@@ -562,10 +585,14 @@ class PotchDataLogger(context: Context, private val closedFileExporter: ((File) 
 
     @Synchronized
     fun getWorkingLogPath(): String? =
-        rawSessions.values.lastOrNull()?.outputs?.values?.lastOrNull()?.file?.absolutePath
+        rawSessions.values.lastOrNull()?.let {
+            if (it.session.usesBundle) PotchSessionBundles.workingFile(it.session.id, "raw.bin")?.absolutePath
+            else it.outputs.values.lastOrNull()?.file?.absolutePath
+        }
     fun getWorkingDebugLogPath(): String? = debugLog.path()
     fun getWorkingStabilityEpisodeLogPath(): String? =
         workingStabilityEpisodeFile?.absolutePath
+            ?: PotchSessionBundles.workingFile(stabilityLogSession?.id, "stability_episodes.csv")?.absolutePath
 
     @Synchronized
     fun closeHandlesForRecovery() {
@@ -589,6 +616,13 @@ class PotchDataLogger(context: Context, private val closedFileExporter: ((File) 
     }
 
     private fun appendCsv(file: File?, vararg values: Any?) {
+        val session = stabilityLogSession
+        if (session?.usesBundle == true) {
+            val row = values.joinToString(",") { csv(it?.toString()?.replace('\n', ' ')?.replace('\r', ' ')) }
+            runCatching { PotchSessionBundles.stability(session.id, stabilityHeader, row, values[2].toString()) }
+                .onFailure { Log.e("PotchDataLogger", "Stability bundle write failed", it) }
+            return
+        }
         if (file == null) return
         // Upsert episode snapshots so process death does not lose all completed episodes,
         // while later candidate selection updates still leave one row per episode.
@@ -622,7 +656,7 @@ class PotchDataLogger(context: Context, private val closedFileExporter: ((File) 
 
         fun listInternalLogFiles(context: Context): List<InternalPotchLogFile> {
             val directory = File(context.applicationContext.filesDir, INTERNAL_LOG_DIR_NAME)
-            return directory.listFiles()
+            val legacy = directory.listFiles()
                 ?.filter { it.isFile && isSupported(it) }
                 ?.sortedByDescending { it.lastModified() }
                 ?.map {
@@ -634,6 +668,7 @@ class PotchDataLogger(context: Context, private val closedFileExporter: ((File) 
                     )
                 }
                 .orEmpty()
+            return (legacy + PotchSessionBundles.list(context)).sortedByDescending { it.lastModifiedMillis }
         }
 
         fun exportInternalLogFilesToDownloads(
@@ -641,14 +676,16 @@ class PotchDataLogger(context: Context, private val closedFileExporter: ((File) 
             fileNames: List<String>
         ): List<String> {
             val directory = File(context.applicationContext.filesDir, INTERNAL_LOG_DIR_NAME)
-            if (!directory.isDirectory) return emptyList()
 
             val selected = if (fileNames.isEmpty()) {
                 directory.listFiles()?.filter { it.isFile && isSupported(it) }.orEmpty()
             } else {
                 selectedLogFiles(directory, fileNames)
             }
-            return selected.mapNotNull { exportFileToDownloads(context.applicationContext, it) }
+            val bundles = if (fileNames.isEmpty()) PotchSessionBundles.list(context).map { it.name }
+                else fileNames.distinct().filter { it.endsWith(".zip") }
+            return selected.mapNotNull { exportFileToDownloads(context.applicationContext, it) } +
+                bundles.mapNotNull { PotchLogExporter.downloadBundle(context, it) }
         }
 
         internal data class LogDeletion(val deleted: Int, val recording: Int)
@@ -657,7 +694,8 @@ class PotchDataLogger(context: Context, private val closedFileExporter: ((File) 
             val app = context.applicationContext
             val directory = File(app.filesDir, INTERNAL_LOG_DIR_NAME)
             val targets = selectedLogFiles(directory, fileNames)
-            if (targets.isEmpty()) return LogDeletion(0, 0)
+            val deletedBundles = fileNames.distinct().count { it.endsWith(".zip") && PotchSessionBundles.delete(app, it) }
+            if (targets.isEmpty()) return LogDeletion(deletedBundles, 0)
 
             val preferences = app.getSharedPreferences("potch_log_files", Context.MODE_PRIVATE)
             val recordingNames = buildSet {
@@ -674,7 +712,7 @@ class PotchDataLogger(context: Context, private val closedFileExporter: ((File) 
                 }
             }
             val (recording, removable) = targets.partition { it.name in recordingNames }
-            return LogDeletion(removable.count { it.delete() }, recording.size)
+            return LogDeletion(deletedBundles + removable.count { it.delete() }, recording.size)
         }
 
         private fun selectedLogFiles(directory: File, names: List<String>): List<File> =
@@ -760,6 +798,7 @@ class PotchDataLogger(context: Context, private val closedFileExporter: ((File) 
         private fun mimeType(file: File): String = when (file.extension.lowercase()) {
             "bin" -> "application/octet-stream"
             "csv" -> "text/csv"
+            "zip" -> "application/zip"
             else -> "text/plain"
         }
     }

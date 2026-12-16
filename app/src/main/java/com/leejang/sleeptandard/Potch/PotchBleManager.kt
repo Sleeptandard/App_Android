@@ -198,6 +198,9 @@ class PotchBleManager(
     private class NotificationLog(val gatt: GattLog, val subscribedAt: Long) {
         val first = AtomicBoolean()
         val firstActive = AtomicBoolean()
+        @Volatile var lastActiveAt = subscribedAt
+        var activeRetryCount = 0
+        var lastActiveRetryAt = subscribedAt
     }
     private var gattLog: GattLog? = null
     @Volatile private var notificationLog: NotificationLog? = null
@@ -801,6 +804,7 @@ class PotchBleManager(
                     lastLog = msg
                 )
             }
+            sessionEvents.linkChanged(false, _state.value, null, bundleOnly = true)
             syncV640SensorMode()
         }
 
@@ -1323,8 +1327,9 @@ class PotchBleManager(
         lastNotificationElapsedMillis = now
         val trace = notificationLog ?: return
         val first = !trace.first.get() && trace.first.compareAndSet(false, true)
-        val firstActive = !trace.firstActive.get() && PotchV640Packet.isActivePacket(value) &&
-            trace.firstActive.compareAndSet(false, true)
+        val active = PotchV640Packet.isActivePacket(value)
+        if (active) trace.lastActiveAt = now
+        val firstActive = active && trace.firstActive.compareAndSet(false, true)
         if (first || firstActive) {
             val type = value.getOrNull(1)?.let { (it.toInt() and 0xff).toString(16) } ?: "-"
             val detail = "bytes=${value.size} type=$type afterSubscribeMs=${now - trace.subscribedAt}"
@@ -1411,6 +1416,30 @@ class PotchBleManager(
         val packetAge = lastNotificationElapsedMillis?.let { now - it }
         return "rssiDbm=${rssi?.dbm ?: "-"} rssiAtMillis=${rssi?.atMillis ?: "-"} " +
             "rssiAgeMs=${rssi?.let { now - it.elapsedMillis } ?: "-"} packetAgeMs=${packetAge ?: "-"}"
+    }
+
+    internal fun checkActiveStreaming() {
+        gattControlHandler.post {
+            val state = _state.value
+            val trace = notificationLog ?: return@post
+            if (!state.isNotificationReady || state.v640SensorMode != PotchV640SensorMode.ACTIVE ||
+                targetV640Mode != PotchV640SensorMode.ACTIVE || dataProcessor.isV640Charging() ||
+                manualDisconnect || commandWriteInFlight || unpairRequest != null
+            ) return@post
+            if (trace.lastActiveAt > trace.lastActiveRetryAt) trace.activeRetryCount = 0
+            val now = SystemClock.elapsedRealtime()
+            val silent = now - trace.lastActiveAt
+            if (silent < 4_000L || now - trace.lastActiveRetryAt < 4_000L || trace.activeRetryCount >= 5) return@post
+            trace.lastActiveRetryAt = now
+            trace.activeRetryCount++
+            val command = PotchV640ModeCommand.START_ACTIVE
+            if (writeCommand(byteArrayOf(command.opcode), withoutResponse = !state.supportsWrite)) {
+                pendingV640Command = command
+                val detail = String.format(java.util.Locale.US, "retry=%d;silent_s=%.1f", trace.activeRetryCount, silent / 1000.0)
+                dataLogger.logSessionEvent("ACTIVE_MODE_RESYNC", detail)
+                dataLogger.logDebug("PotchGatt", "event=active_mode_resync $detail")
+            }
+        }
     }
 
     private fun syncV640SensorMode() {

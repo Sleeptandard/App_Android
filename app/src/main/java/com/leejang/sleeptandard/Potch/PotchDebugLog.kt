@@ -28,10 +28,16 @@ internal class PotchDebugLog(
     private val app = context.applicationContext
     private val preferences = app.getSharedPreferences("potch_log_files", Context.MODE_PRIVATE)
 
-    fun start(): Unit = synchronized(lock) {
+    fun start(legacyRecording: Boolean = false): Unit = synchronized(lock) {
         runCatching {
             val current = activeFile()
             if (current != null && preferences.getString(OWNER, null) == processToken) return@synchronized
+            if (current == null && !legacyRecording && AlarmLogSessionStore(app).load().none {
+                    !it.usesBundle && it.phase != AlarmLogPhase.CLOSED
+                }) {
+                log(TAG, "event=process_started pid=$pid")
+                return@synchronized
+            }
 
             val file = current ?: createFile()
             if (current != null) recordPreviousExit(file)
@@ -62,6 +68,9 @@ internal class PotchDebugLog(
     }
 
     fun associateSession(id: String?): Unit = synchronized(lock) {
+        bundleSessionId = id?.takeIf { sessionId ->
+            AlarmLogSessionStore(app).load().any { it.id == sessionId && it.usesBundle }
+        }
         if (preferences.getString(OWNER, null) != processToken ||
             preferences.getString(SESSION, null) == id
         ) return@synchronized
@@ -72,10 +81,21 @@ internal class PotchDebugLog(
 
     fun log(tag: String, message: String, level: String = "I", timestamp: Long = System.currentTimeMillis()) =
         synchronized(lock) {
-            runCatching { activeFile()?.let { append(it, tag, message, level, timestamp) } }
-                .onFailure(::reportFailure)
+            write(tag, message, level, timestamp, bundleSessionId)
             Unit
         }
+
+    private fun write(tag: String, message: String, level: String, at: Long, sessionId: String?) {
+        runCatching {
+            val legacy = activeFile()?.takeIf { sessionId == null }
+            if (legacy != null) append(legacy, tag, message, level, at)
+            else {
+                val time = formatTime("yyyy-MM-dd HH:mm:ss.SSS", at)
+                val clean = message.replace('\r', ' ').replace('\n', ' ')
+                PotchSessionBundles.debug(app, sessionId, "$time $level/$tag: $clean\n")
+            }
+        }.onFailure(::reportFailure)
+    }
 
     fun connectionEvent(
         event: String,
@@ -84,7 +104,7 @@ internal class PotchDebugLog(
         gatt: String? = null,
         session: AlarmLogSession? = null
     ) {
-        val sessionId = session?.id ?: preferences.getString(SESSION, null)
+        val sessionId = session?.id ?: bundleSessionId ?: preferences.getString(SESSION, null)
         val message = buildString {
             append("event=$event pid=$pid session=${sessionId ?: "-"}")
             session?.let { append(" revision=${it.revision}") }
@@ -93,7 +113,10 @@ internal class PotchDebugLog(
             if (detail.isNotEmpty()) append(" ").append(detail.replace('\r', ' ').replace('\n', ' '))
         }
         Log.i(CONNECTION_TAG, message)
-        log(CONNECTION_TAG, message)
+        synchronized(lock) {
+            val bundleId = if (session == null) bundleSessionId else session.id.takeIf { session.usesBundle }
+            write(CONNECTION_TAG, message, "I", System.currentTimeMillis(), bundleId)
+        }
     }
 
     fun finish(reason: String, export: (File) -> Unit): Unit = synchronized(lock) {
@@ -109,7 +132,9 @@ internal class PotchDebugLog(
             .remove(SESSION).remove(REPORTED_OWNER).commit())
     }
 
-    fun path(): String? = synchronized(lock) { activeFile()?.absolutePath }
+    fun path(): String? = synchronized(lock) {
+        PotchSessionBundles.workingFile(bundleSessionId, "debug.log")?.absolutePath ?: activeFile()?.absolutePath
+    }
 
     private fun activeFile(): File? = preferences.getString(FILE, null)?.let { name ->
         File(File(app.filesDir, PotchDataLogger.INTERNAL_LOG_DIR_NAME), name)
@@ -169,11 +194,12 @@ internal class PotchDebugLog(
         const val SESSION = "ble_owner_session"
         const val REPORTED_OWNER = "ble_reported_owner"
         val lock = Any()
+        @Volatile var bundleSessionId: String? = null
         val processToken: String = UUID.randomUUID().toString()
         val pid: Int = Process.myPid()
 
         fun formatTime(pattern: String, millis: Long): String =
-            SimpleDateFormat(pattern, Locale.getDefault()).format(Date(millis))
+            SimpleDateFormat(pattern, Locale.US).format(Date(millis))
 
         fun exitReasonName(reason: Int): String = when (reason) {
             ApplicationExitInfo.REASON_EXIT_SELF -> "EXIT_SELF"

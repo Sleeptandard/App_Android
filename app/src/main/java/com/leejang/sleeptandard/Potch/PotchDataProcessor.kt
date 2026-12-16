@@ -364,7 +364,8 @@ class PotchDataProcessor(
     private val dataLogger: PotchDataLogger? = null,
     private val arousalCalculator: PotchArousalCalculator = PotchArousalCalculator(),
     private val stabilityCalculator: PotchStabilitySessions? = null,
-    private val elapsedRealtime: () -> Long = SystemClock::elapsedRealtime
+    private val elapsedRealtime: () -> Long = SystemClock::elapsedRealtime,
+    private val onChargerConnected: () -> Unit = {}
 ) {
     private data class ParsedPacket(
         val sequence: Int,
@@ -462,7 +463,9 @@ class PotchDataProcessor(
     private val v640LiveWaveforms = V640LiveWaveformBuffer()
     private var v640Hardware = false
     private var v640StartMillis: Long? = null
-    private var v640LastOptical: PotchV640Packet.Optical? = null
+    @Volatile private var v640LastOptical: PotchV640Packet.Optical? = null
+
+    internal fun isV640Charging(): Boolean = v640LastOptical?.isCharging == true
     private var v640EcgContinuity = 0
 
     private val burstPackets = ArrayList<ParsedPacket>(PACKETS_PER_BURST)
@@ -664,6 +667,7 @@ class PotchDataProcessor(
                 val voltage = v640SensorData(emptyList(), 0L).batteryVoltage.takeIf { it.isFinite() }
                     ?.let { String.format(java.util.Locale.ROOT, "%.3f", it) }.orEmpty()
                 dataLogger?.logSessionEvent("CHARGER_CONNECTED", "v_bat=$voltage")
+                onChargerConnected()
             }
         }
         val wasLeadOff = _state.value.latestV640Ecg?.leadOff == true

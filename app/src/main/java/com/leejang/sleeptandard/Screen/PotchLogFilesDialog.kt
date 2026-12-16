@@ -25,6 +25,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TriStateCheckbox
@@ -49,6 +50,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import com.leejang.sleeptandard.Potch.PotchBleViewModel
+import com.leejang.sleeptandard.Potch.PotchSessionBundles
 import com.leejang.sleeptandard.ui.theme.SkyBlue
 import java.text.DateFormat
 import java.util.Date
@@ -64,6 +66,7 @@ internal fun PotchLogFilesDialog(viewModel: PotchBleViewModel, onDismiss: () -> 
     var pendingDelete by remember { mutableStateOf(emptyList<String>()) }
     var pendingDownload by rememberSaveable { mutableStateOf<ArrayList<String>?>(null) }
     var permissionDenied by rememberSaveable { mutableStateOf(false) }
+    var showSettings by rememberSaveable { mutableStateOf(false) }
     val allNames = remember(files) { files.mapTo(mutableSetOf()) { it.name } }
     val selection = remember(allNames, selectedNames) { selectedNames intersect allNames }
     val allSelected = when {
@@ -95,7 +98,10 @@ internal fun PotchLogFilesDialog(viewModel: PotchBleViewModel, onDismiss: () -> 
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text("로그파일 목록", style = MaterialTheme.typography.titleLarge)
-                    TextButton(onClick = onDismiss) { Text("닫기", color = SkyBlue) }
+                    Row {
+                        TextButton(onClick = { showSettings = true }) { Text("설정", color = SkyBlue) }
+                        TextButton(onClick = onDismiss) { Text("닫기", color = SkyBlue) }
+                    }
                 }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -183,6 +189,8 @@ internal fun PotchLogFilesDialog(viewModel: PotchBleViewModel, onDismiss: () -> 
         }
     }
 
+    if (showSettings) PotchLoggingSettingsDialog(onDismiss = { showSettings = false })
+
     if (pendingDelete.isNotEmpty()) {
         AlertDialog(
             onDismissRequest = { pendingDelete = emptyList() },
@@ -198,4 +206,38 @@ internal fun PotchLogFilesDialog(viewModel: PotchBleViewModel, onDismiss: () -> 
             }
         )
     }
+}
+
+@Composable
+private fun PotchLoggingSettingsDialog(onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    val prefs = remember(context) { PotchSessionBundles.settings(context) }
+    val subject = remember(context) { PotchSessionBundles.subjectId(context) }
+    var research by rememberSaveable { mutableStateOf(prefs.getBoolean("research", false)) }
+    var debug by rememberSaveable { mutableStateOf(prefs.getBoolean("debug", true)) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("수면 로그 설정") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("파일명 닉네임 · $subject")
+                Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
+                    Text("연구 상세 로깅 (1Hz)")
+                    Switch(checked = research, onCheckedChange = { research = it })
+                }
+                Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
+                    Text("세션 진단 로그")
+                    Switch(checked = debug, onCheckedChange = { debug = it })
+                }
+                Text("다음 수면 세션부터 적용됩니다.", style = MaterialTheme.typography.bodySmall)
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                prefs.edit().putBoolean("research", research).putBoolean("debug", debug).apply()
+                onDismiss()
+            }) { Text("저장") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("취소") } }
+    )
 }

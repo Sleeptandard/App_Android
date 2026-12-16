@@ -123,7 +123,7 @@ class AlarmRingActivity : ComponentActivity() {
             Log.e(TAG, "Failed to cancel Potch alarm reservations", e)
         }
 
-        // 해제 시점부터 5분간 데이터를 더 받은 뒤 로그 저장과 연결 종료를 수행한다.
+        // 해제 시점부터 추가 센싱 유예를 적용한 뒤 로그를 마감한다.
         val reviewSessionId = PotchPostAlarmStopReceiver.schedule(this, alarmId, intent.getStringExtra("logSessionId"))
 
         // MainActivity가 새 Intent를 처리하기 전에 알람 상태를 먼저 확정한다.

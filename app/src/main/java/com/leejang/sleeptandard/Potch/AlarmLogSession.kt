@@ -13,8 +13,10 @@ data class AlarmLogSession(
     val stabilityStopAtMillis: Long = 0L,
     val alarmSetAtMillis: Long = startedAtMillis,
     val revision: Long = 0L,
-    val serverSessionId: String? = id
+    val serverSessionId: String? = id,
+    val recordingProcess: String? = null
 ) {
+    val usesBundle: Boolean get() = recordingProcess != null
     val isAdditionalSensing: Boolean
         get() = phase == AlarmLogPhase.AFTER_CANCEL || phase == AlarmLogPhase.POST_ALARM
 
@@ -42,7 +44,7 @@ data class AlarmLogSession(
     )
 
     companion object {
-        const val POST_ALARM_MILLIS = 5 * 60_000L
+        const val POST_ALARM_MILLIS = 60_000L
     }
 }
 
@@ -60,7 +62,8 @@ object AlarmLogSessionPolicy {
 
     fun schedule(
         sessions: List<AlarmLogSession>, alarmId: Int, target: Long, now: Long, newId: String,
-        connected: Boolean = false
+        connected: Boolean = false,
+        recordingProcess: String? = null
     ): List<AlarmLogSession> {
         val previous = sessions.lastOrNull {
             it.phase == AlarmLogPhase.SCHEDULED ||
@@ -77,7 +80,7 @@ object AlarmLogSessionPolicy {
             }
         }
         return if (previous != null) updated else
-            updated + AlarmLogSession(newId, alarmId, target, now, serverSessionId = null)
+            updated + AlarmLogSession(newId, alarmId, target, now, serverSessionId = null, recordingProcess = recordingProcess)
     }
 
     fun cancel(sessions: List<AlarmLogSession>, target: Long, now: Long, connected: Boolean = false) = sessions.map {

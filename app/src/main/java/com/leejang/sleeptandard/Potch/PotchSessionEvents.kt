@@ -32,15 +32,28 @@ internal class PotchSessionEvents(context: Context, private val publish: ((name:
         graceEnded(session, "alarm_rescheduled")
         record(session, "ALARM_SET", "target=${time(session.targetTimeMillis, targetTime)};" +
             "window_start=${time(session.targetTimeMillis - AlarmScheduler.MONITORING_WINDOW_MILLIS, targetTime)};" +
-            "sound=${detailValue(sound)};vib=$vibration", at = System.currentTimeMillis())
+            "sound=${detailValue(sound).ifBlank { "default" }};vib=$vibration", at = System.currentTimeMillis())
+        if (session.usesBundle) PotchDebugLog(app).associateSession(session.id)
     }
 
     fun ring(sessionId: String, early: Boolean, at: Long, score: Double?): Boolean = synchronized(lock) {
         val session = store.load().find { it.id == sessionId } ?: return false
         if (prefs.contains("ring:$sessionId")) return true
-        if (!record(session, if (early) "SMART_WAKE_TRIGGERED" else "DEADLINE_ALARM_TRIGGERED",
-            "early_s=${decimal((session.targetTimeMillis - at).coerceAtLeast(0) / 1000.0, 1)};" +
-            "source=${if (early) "android_score" else "android_scheduler"}", at, score)) return false
+        val code = if (early) "SMART_WAKE_TRIGGERED" else "DEADLINE_ALARM_TRIGGERED"
+        val effectiveScore = score ?: latest?.takeIf { it.sessionId == sessionId && (at - it.at) in 0L..3_000L }?.score
+        val aic = decimal(effectiveScore, 2).ifEmpty { "none" }
+        val kind = if (early) "Threshold" else "DeadlineFallback"
+        val earlySeconds = decimal((session.targetTimeMillis - at).coerceAtLeast(0) / 1000.0, 1)
+        val linked = if (PotchServiceStateHolder.bleState.value.isConnected) 1 else 0
+        val detail = if (early) {
+            "kind=$kind;early_s=$earlySeconds;aic=$aic;theta=${decimal(AlarmScheduler.POTCH_SCORE_THRESHOLD, 2)};stage=none;source=pre_aic_engine"
+        } else {
+            "early_s=0.0;aic=$aic;stage=none;ble=$linked;source=android_scheduler"
+        }
+        if (!record(session, code, detail, at, effectiveScore)) return false
+        if (session.usesBundle) PotchSessionBundles.outcome(app, session.id) {
+            it.put("trigger_code", code).put("trigger_kind", kind).put("trigger_ts_ms", at)
+        }
         prefs.edit().putLong("ring:$sessionId", at)
             .putBoolean("early:$sessionId", early).commit()
         true
@@ -82,9 +95,10 @@ internal class PotchSessionEvents(context: Context, private val publish: ((name:
 
     fun finish(session: AlarmLogSession, reason: String, at: Long = System.currentTimeMillis()) {
         synchronized(lock) {
-            val file = file(session)?.takeIf { it.isFile } ?: return
+            val file = if (session.usesBundle) PotchSessionBundles.workingFile(session.id, "events.csv") else file(session)
+            if (file?.isFile != true) return
             if (finished(session.id)) {
-                if (!PotchLogExporter.isClosed(app, file.name)) export(file.name, update = false)
+                if (!session.usesBundle && !PotchLogExporter.isClosed(app, file.name)) export(file.name, update = false)
                 return
             }
             graceEnded(session, reason, at)
@@ -93,12 +107,17 @@ internal class PotchSessionEvents(context: Context, private val publish: ((name:
             val downMs = prefs.getLong("down_ms:$id", 0L) + if (downAt == 0L) 0L else (at - downAt).coerceAtLeast(0)
             val drops = prefs.getInt("drops:$id", 0)
             val total = (at - session.startedAtMillis).coerceAtLeast(0) / 1000.0
-            if (record(session, "SESSION_END", "reason=$reason;total_s=${decimal(total, 1)};" +
+            val endReason = if (session.usesBundle && reason in setOf("sensing_ended", "alarm_dismissed", "ble_disconnected", "service_stopped", "service_restarted")) "normal" else reason
+            if (record(session, "SESSION_END", "reason=$endReason;total_s=${decimal(total, 1)};" +
                     "ble_drops=$drops;ble_down_s=${decimal(downMs / 1000.0, 1)}", at)) {
+                if (session.usesBundle) PotchSessionBundles.outcome(app, id) {
+                    it.put("end_reason", endReason).put("ble_drops", drops)
+                        .put("ble_down_s", decimal(downMs / 1000.0, 1).toDouble())
+                }
                 prefs.edit().putBoolean("ended:$id", true).remove("owner:$id").remove("down:$id")
                     .remove("down_ms:$id").remove("drops:$id").remove("ring:$id").remove("early:$id")
                     .remove("window:$id").commit()
-                export(file.name, update = false)
+                if (!session.usesBundle) export(file.name, update = false)
             }
         }
     }
@@ -109,16 +128,21 @@ internal class PotchSessionEvents(context: Context, private val publish: ((name:
                 (session.targetTimeMillis - AlarmScheduler.MONITORING_WINDOW_MILLIS) until session.targetTimeMillis) return
             if (prefs.getLong("window:${session.id}", -1L) == session.revision) return
             val remaining = (session.targetTimeMillis - at) / 1000.0
-            if (record(session, "WINDOW_OPENED", "remaining_s=${decimal(remaining, 0)}", at)) {
+            val stream = latest?.takeIf { it.sessionId == session.id && it.frame != null && (at - it.at) in 0L..3_000L }
+            val detail = "remaining_s=${decimal(remaining, 0)}" + if (stream == null) ";note=no_aic_stream"
+                else ";u=0.000;theta=${decimal(AlarmScheduler.POTCH_SCORE_THRESHOLD, 1)}"
+            if (record(session, "WINDOW_OPENED", detail, at)) {
                 prefs.edit().putLong("window:${session.id}", session.revision).apply()
             }
         }
     }
 
-    fun linkChanged(wasConnected: Boolean, state: PotchBleState, rssi: Int?) {
+    fun linkChanged(wasConnected: Boolean, state: PotchBleState, rssi: Int?, bundleOnly: Boolean = false) {
         if (wasConnected == state.isConnected) return
         if (!state.isConnected) latest = null
         val session = liveSession() ?: return
+        if (bundleOnly && !session.usesBundle) return
+        if (session.usesBundle && state.isConnected && !state.isNotificationReady) return
         synchronized(lock) {
             val at = System.currentTimeMillis()
             val id = session.id
@@ -144,12 +168,15 @@ internal class PotchSessionEvents(context: Context, private val publish: ((name:
 
     fun measurements(sessionId: String, at: Long, frame: V640DpFrame?, score: Double, imuSampleCount: Int) {
         latest = SessionMeasurement(sessionId, at, frame, score, imuSampleCount)
+        if (frame != null) firstDpSessionId = sessionId
     }
 
-    fun rawStarted(session: AlarmLogSession, filename: String) {
+    fun rawStarted(session: AlarmLogSession, filename: String, at: Long = System.currentTimeMillis()) {
         synchronized(lock) {
             val key = "paired:${session.id}"
-            if (prefs.getString(key, null) != filename && record(session, "RAW_STARTED", "paired_bin=$filename")) {
+            val delay = (at - session.startedAtMillis).coerceAtLeast(0)
+            val detail = "paired_bin=$filename" + if (session.usesBundle) ";first_pkt_delay_ms=$delay" else ""
+            if (prefs.getString(key, null) != filename && record(session, "RAW_STARTED", detail, at)) {
                 prefs.edit().putString(key, filename).commit()
             }
         }
@@ -165,17 +192,19 @@ internal class PotchSessionEvents(context: Context, private val publish: ((name:
             val started = prefs.getLong("review_started", 0L)
             val target = prefs.getLong("review_target", 0L)
             val session = store.load().find { it.id == sessionId }
-                ?: AlarmLogSession(sessionId, 0, target, started, AlarmLogPhase.CLOSED)
+                ?: AlarmLogSession(sessionId, 0, target, started, AlarmLogPhase.CLOSED,
+                    recordingProcess = "closed".takeIf { prefs.getBoolean("review_bundle", false) })
             if (record(session, "WAKE_FEEDBACK", "freshness=$freshness", allowFinished = true)) {
-                prefs.edit().remove("review_session").remove("review_started").remove("review_target").commit()
-                if (finished(sessionId)) file(session)?.let { export(it.name, update = true) }
+                prefs.edit().remove("review_session").remove("review_started").remove("review_target").remove("review_bundle").commit()
+                if (session.usesBundle) PotchSessionBundles.outcome(app, sessionId) { it.put("wake_freshness_1to5", freshness) }
+                else if (finished(sessionId)) file(session)?.let { export(it.name, update = true) }
             }
         }
     }
 
     private fun rememberFeedbackSession(session: AlarmLogSession) {
         prefs.edit().putString("review_session", session.id).putLong("review_started", session.startedAtMillis)
-            .putLong("review_target", session.targetTimeMillis).commit()
+            .putLong("review_target", session.targetTimeMillis).putBoolean("review_bundle", session.usesBundle).commit()
     }
 
     private fun export(name: String, update: Boolean) {
@@ -186,7 +215,10 @@ internal class PotchSessionEvents(context: Context, private val publish: ((name:
         }.onFailure { Log.w(TAG, "Could not queue export for $name", it) }
     }
 
-    internal fun snapshot(session: AlarmLogSession, at: Long): Boolean = record(session, "SNAPSHOT", "", at)
+    internal fun snapshot(session: AlarmLogSession, at: Long): Boolean {
+        if (session.usesBundle && (at - session.startedAtMillis < 950L || firstDpSessionId != session.id)) return false
+        return record(session, "SNAPSHOT", "", at)
+    }
 
     fun monitor() {
         synchronized(lock) {
@@ -258,6 +290,13 @@ internal class PotchSessionEvents(context: Context, private val publish: ((name:
         runCatching {
             val id = session.id
             if (finished(id) && !allowFinished) return false
+            if (session.usesBundle) {
+                return PotchSessionBundles.event(app, session, code, at, allowFinished,
+                    start = { ts, zone ->
+                        row(session, "SESSION_START", "mode=alarm;hw=none;paired_bin=none", ts, null, connected, zone = zone)
+                    },
+                    row = { ts, zone -> row(session, code, detail, ts, score, connected, leadOff, zone) })
+            }
             var file = file(session)
             if (file == null) {
                 val registeredName = app.getSharedPreferences("potch_service", Context.MODE_PRIVATE)
@@ -293,7 +332,7 @@ internal class PotchSessionEvents(context: Context, private val publish: ((name:
 
     private fun row(
         session: AlarmLogSession, code: String, detail: String, at: Long, triggerScore: Double?,
-        connected: Boolean, leadOff: Boolean? = null
+        connected: Boolean, leadOff: Boolean? = null, zone: ZoneId = ZoneId.systemDefault()
     ): String {
         val ble = PotchServiceStateHolder.bleState.value
         val processor = PotchServiceStateHolder.processorState.value
@@ -304,21 +343,32 @@ internal class PotchSessionEvents(context: Context, private val publish: ((name:
         val frame = measurement?.frame
         val score = triggerScore ?: measurement?.score
         val start = session.targetTimeMillis - AlarmScheduler.MONITORING_WINDOW_MILLIS
-        val progress = if (at >= start) ((at - start).toDouble() / AlarmScheduler.MONITORING_WINDOW_MILLIS).coerceIn(0.0, 1.0) else null
+        val windowRevision = prefs.getLong("window:${session.id}", -1L)
+        val windowRecorded = code in setOf("WINDOW_OPENED", "SMART_WAKE_TRIGGERED", "DEADLINE_ALARM_TRIGGERED") ||
+            windowRevision == session.revision || (windowRevision >= 0 &&
+                (session.isAdditionalSensing || session.phase == AlarmLogPhase.CLOSED) && windowRevision == session.revision - 1)
+        val windowEvent = windowRecorded && code !in setOf("WAKE_FEEDBACK", "SESSION_START", "ALARM_SET")
+        val progress = when {
+            session.usesBundle && code == "WINDOW_OPENED" -> 0.0
+            at >= start && (!session.usesBundle || windowEvent) ->
+                ((at - start).toDouble() / AlarmScheduler.MONITORING_WINDOW_MILLIS).coerceIn(0.0, 1.0)
+            else -> null
+        }
         val threshold = AlarmScheduler.POTCH_SCORE_THRESHOLD.takeIf {
-            at in start until session.targetTimeMillis && (session.phase == AlarmLogPhase.SCHEDULED || code == "SMART_WAKE_TRIGGERED")
+            if (session.usesBundle) progress != null
+            else at in start until session.targetTimeMillis && (session.phase == AlarmLogPhase.SCHEDULED || code == "SMART_WAKE_TRIGGERED")
         }
         return listOf(
-            at.toString(), time(at, localTime), decimal((at - session.startedAtMillis).coerceAtLeast(0) / 1000.0, 3),
+            at.toString(), time(at, localTime, zone), decimal((at - session.startedAtMillis).coerceAtLeast(0) / 1000.0, 3),
             if (code == "SNAPSHOT") "SNAPSHOT" else "EVENT", code, "android_pre_aic",
             decimal(score, 2), decimal(threshold, 2),
             "", "", "", "", "", "", "", "",
             decimal(frame?.hr30s, 2), decimal(frame?.respRr60s, 2),
             decimal(frame?.accAct10sMg?.takeIf { measurement.imuSampleCount >= 4 }, 2),
             decimal(frame?.sqiEcg, 3), decimal(frame?.sqiPpg, 3), if (connected) "1" else "0",
-            if (leadOff ?: (connected && processor.latestV640Ecg?.leadOff == true)) "1" else "0", time(session.targetTimeMillis, targetTime),
+            if (leadOff ?: (connected && processor.latestV640Ecg?.leadOff == true)) "1" else "0", time(session.targetTimeMillis, targetTime, zone),
             decimal(progress, 4), detail
-        ).joinToString(",", postfix = "\r\n", transform = ::csvField)
+        ).joinToString(",", postfix = if (session.usesBundle) "\n" else "\r\n", transform = ::csvField)
     }
 
     private fun append(file: File, row: String, sync: Boolean) = FileOutputStream(file, true).use {
@@ -357,10 +407,12 @@ internal class PotchSessionEvents(context: Context, private val publish: ((name:
         var ticker: Job? = null
         var observingActivities = false
         @Volatile var latest: SessionMeasurement? = null
+        @Volatile var firstDpSessionId: String? = null
         val localTime = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSS", Locale.ROOT)
         val targetTime = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss", Locale.ROOT)
 
-        fun time(at: Long, format: DateTimeFormatter): String = format.format(Instant.ofEpochMilli(at).atZone(ZoneId.systemDefault()))
+        fun time(at: Long, format: DateTimeFormatter, zone: ZoneId = ZoneId.systemDefault()): String =
+            format.format(Instant.ofEpochMilli(at).atZone(zone))
         fun decimal(value: Double?, digits: Int): String = value?.takeIf { it.isFinite() }
             ?.let { String.format(Locale.ROOT, "%.${digits}f", it) }.orEmpty()
         fun detailValue(value: String): String = value.replace(';', ',').replace('\n', ' ').replace('\r', ' ')

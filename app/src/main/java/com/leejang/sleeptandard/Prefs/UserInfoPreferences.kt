@@ -23,11 +23,13 @@ class UserInfoPreferences(private val context: Context) {
         return User(
             email = prefs.getString("email", "") ?: "",
             pw = prefs.getString("password","") ?: "",
-            nickname = prefs.getString("nickname", "") ?: "",
+            nickname = loadNickname(),
             gender = prefs.getString("gender", "") ?: "",
             birthdate = prefs.getString("birthdate", "") ?: "",
         )
     }
+
+    fun loadNickname(): String = prefs.getString("nickname", "").orEmpty()
 
     fun clearUserInfo(){
         prefs.edit {
