@@ -4,7 +4,11 @@ import android.app.AlarmManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.util.Log
+import android.widget.Toast
+import java.util.UUID
+import com.leejang.sleeptandard.Potch.aic.AicLogFiles
 import com.leejang.sleeptandard.Potch.PotchBleForegroundService
 import com.leejang.sleeptandard.Potch.AlarmLogSessionStore
 import com.leejang.sleeptandard.Potch.PotchSessionEvents
@@ -28,56 +32,60 @@ class AlarmScheduler(private val context: Context) {
 
     fun getAlarmManager(): AlarmManager = alarmManager
 
-    fun schedule(alarm: Alarm) {
-        val preferences = AlarmPreferences(context)
-        val previousTarget = preferences.getScheduledTriggerTimeMillis()
-        cancelPendingIntents(alarm.id)
-        PotchBleForegroundService.requestStopAlarmMonitoring(context, previousTarget)
-
-        val targetTime = calculateNextTriggerTime(alarm)
-        val alarmSetAtMillis = System.currentTimeMillis()
-        preferences.saveAlarm(alarm, targetTime)
-
-        Log.i(
-            WTF_TAG,
-            "${alarm.hour}시 ${alarm.minute}분 알람설정 되었음. " +
-                "isAm=${alarm.isAm}, alarmId=${alarm.id}, targetTimeMillis=$targetTime"
-        )
-
-        alarmManager.setExactAndAllowWhileIdle(
-            AlarmManager.RTC_WAKEUP,
-            targetTime,
-            targetPendingIntent(alarm)
-        )
-        SleepSessionStartManager.createOrUpdate(
-            context = context,
-            alarmId = alarm.id,
-            targetTimeMillis = targetTime,
-            alarmSetAtMillis = alarmSetAtMillis,
-            sound = alarm.ringtoneUri,
-            vibration = alarm.vibrationEnabled
-        )
-
-        val monitoringStartTime = targetTime - MONITORING_WINDOW_MILLIS
-        Log.i(
-            WTF_TAG,
-            "알람 시스템 예약 시작: alarmId=${alarm.id}, " +
-                "monitoringStartTimeMillis=$monitoringStartTime, " +
-                "targetTimeMillis=$targetTime, now=${System.currentTimeMillis()}"
-        )
-        if (monitoringStartTime <= System.currentTimeMillis()) {
-            PotchAlarmMonitorReceiver.startMonitoring(
-                context = context,
-                alarmId = alarm.id,
-                targetTimeMillis = targetTime
-            )
-        } else {
-            alarmManager.setExactAndAllowWhileIdle(
-                AlarmManager.RTC_WAKEUP,
-                monitoringStartTime,
-                monitoringPendingIntent(alarm.id, targetTime)
-            )
+    fun schedule(alarm: Alarm): Boolean {
+        val prefs = AlarmPreferences(context)
+        if (prefs.isAlarmRinging()) return false
+        val previous = prefs.scheduled()
+        val target = calculateNextTriggerTime(alarm)
+        val booking = AlarmReservation(alarm.id, target, UUID.randomUUID().toString(), System.currentTimeMillis())
+        // Different Intent data keeps the old exact alarm intact during replacement.
+        try {
+            check(booking.target > booking.armedAt)
+            scheduleDeadline(booking)
+            check(prefs.activate(alarm, booking))
+        } catch (failure: RuntimeException) {
+            remove(booking)
+            Log.e(WTF_TAG, "Could not register deadline", failure)
+            val message = if (previous != null && previous == prefs.scheduled())
+                "새 알람을 예약하지 못했습니다. 이전 예약을 유지합니다."
+            else "알람 예약에 실패했습니다. 정확한 알람 권한을 확인해 주세요."
+            Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+            return false
         }
+        previous?.let {
+            AicLogFiles.record(context, it, "REPLACED")
+            remove(it)
+        }
+        AicLogFiles.record(context, booking, "SCHEDULED", when {
+            alarm.hasAudio && alarm.vibrationEnabled -> "AUDIO_AND_VIBRATION"
+            alarm.hasAudio -> "AUDIO"
+            alarm.vibrationEnabled -> "VIBRATION"
+            else -> "SILENT"
+        })
+        if (!alarm.hasAudio && !alarm.vibrationEnabled) {
+            Toast.makeText(context, "소리와 진동이 꺼져 있어 정시에만 알림을 표시합니다.", Toast.LENGTH_LONG).show()
+        }
+
+        // Logging and monitoring failures must not undo a successful exact alarm.
+        runCatching {
+            SleepSessionStartManager.createOrUpdate(
+                context = context, alarmId = alarm.id, targetTimeMillis = target,
+                alarmSetAtMillis = booking.armedAt, sound = alarm.ringtoneUri, vibration = alarm.vibrationEnabled
+            )
+        }.onFailure { Log.e(WTF_TAG, "Sleep session unavailable", it) }
+
+        val opening = target - MONITORING_WINDOW_MILLIS
+        runCatching {
+            if (opening <= System.currentTimeMillis()) {
+                PotchAlarmMonitorReceiver.startMonitoring(context, booking)
+            } else {
+                alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, opening, pending(booking, true))
+            }
+        }.onFailure {
+            AicLogFiles.record(context, booking, "MONITOR_FAILED")
+            Log.w(WTF_TAG, "Monitoring unavailable, keeping exact alarm", it)
+        }
+        return true
     }
 
     fun calculateNextTriggerTime(alarm: Alarm): Long {
@@ -91,7 +99,7 @@ class AlarmScheduler(private val context: Context) {
             set(Calendar.MILLISECOND, 0)
         }
 
-        if (target.before(now)) {
+        if (!target.after(now)) {
             target.add(Calendar.DAY_OF_MONTH, 1)
         }
 
@@ -99,147 +107,65 @@ class AlarmScheduler(private val context: Context) {
         return triggerTime
     }
 
-    /** Cancels both the target-time alarm and the wake-window monitoring alarm. */
-    fun cancel(alarm: Alarm) {
+    internal fun cancel(booking: AlarmReservation): Boolean {
         val preferences = AlarmPreferences(context)
-        val targetTime = preferences.getScheduledTriggerTimeMillis()
-        cancelPendingIntents(alarm.id)
-        preferences.clearScheduledTriggerTime()
-        PotchBleForegroundService.requestStopAlarmMonitoring(context, targetTime)
-        val session = AlarmLogSessionStore(context).cancel(targetTime, PotchBleForegroundService.isSensingConnected())
-        if (session != null) {
-            PotchSessionEvents(context).cancelled(session, System.currentTimeMillis())
-            PotchPostAlarmStopReceiver.onSensingChanged(context, session)
+        if (preferences.scheduled() != booking) return false
+        AicLogFiles.record(context, booking, "CANCELLED")
+        preferences.clearAlarm()
+        remove(booking)
+        runCatching {
+            val session = AlarmLogSessionStore(context).cancel(booking.target, PotchBleForegroundService.isSensingConnected())
+            if (session != null) {
+                PotchSessionEvents(context).cancelled(session, System.currentTimeMillis())
+                PotchPostAlarmStopReceiver.onSensingChanged(context, session)
+            } else PotchBleForegroundService.requestSyncAlarmLogging(context)
+        }.onFailure { Log.w(WTF_TAG, "Alarm cancelled, session cleanup unavailable", it) }
+        return true
+    }
+
+    internal fun scheduleDeadline(booking: AlarmReservation) {
+        alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, booking.target, pending(booking, false))
+    }
+
+    /** Invalidate only the PendingIntents owned by this booking. */
+    internal fun remove(booking: AlarmReservation) {
+        for (monitor in listOf(false, true)) {
+            runCatching {
+                val request = if (monitor) monitoringRequestCode(booking.id) else booking.id
+                val pi = PendingIntent.getBroadcast(context, request, intent(booking, monitor),
+                    PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE) ?: return@runCatching
+                alarmManager.cancel(pi)
+                pi.cancel()
+            }.onFailure { Log.w(WTF_TAG, "Could not remove old alarm", it) }
         }
-        else PotchBleForegroundService.requestSyncAlarmLogging(context)
-        Log.i(
-            WTF_TAG,
-            "알람 예약 취소: alarmId=${alarm.id}, targetTimeMillis=$targetTime, " +
-                "hasAlarm=${preferences.isAlarmSet()}"
-        )
+        runCatching { PotchBleForegroundService.requestStopAlarmMonitoring(context, booking.target, booking.token) }
+            .onFailure { Log.w(WTF_TAG, "Could not stop old monitor", it) }
     }
 
-    /**
-     * Called by the Potch service after a score strictly greater than 80 is observed.
-     * The scheduled alarms are removed before the normal alarm receiver is invoked.
-     */
-    fun triggerFromPotch(alarm: Alarm, targetTimeMillis: Long, score: Double) {
-        Log.i(
-            WTF_TAG,
-            "Potch 조기 알람 트리거: alarmId=${alarm.id}, targetTimeMillis=$targetTimeMillis"
-        )
-        cancelPendingIntents(alarm.id)
-        AlarmPreferences(context).clearScheduledTriggerTime()
-        PotchBleForegroundService.requestDisarmAlarmMonitoring(context, targetTimeMillis)
-        context.sendBroadcast(
-            createRingIntent(context, alarm).apply {
-                putExtra(EXTRA_TARGET_TIME_MILLIS, targetTimeMillis)
-                putExtra(EXTRA_TRIGGER_SOURCE, TRIGGER_SOURCE_POTCH_EARLY)
-                putExtra(EXTRA_TRIGGER_SCORE, score)
-            }
-        )
-    }
-
-    /** Cleanup used when the target-time fallback alarm actually fires. */
-    fun completeTriggeredAlarm(alarmId: Int, targetTimeMillis: Long) {
-        Log.i(
-            WTF_TAG,
-            "알람 수신 후 예약 정리: alarmId=$alarmId, targetTimeMillis=$targetTimeMillis"
-        )
-        cancelPendingIntents(alarmId)
-        AlarmPreferences(context).clearScheduledTriggerTime()
-        PotchBleForegroundService.requestDisarmAlarmMonitoring(context, targetTimeMillis)
-    }
-
-    /** RingActivity에서 알람을 해제할 때 예약만 정리하고 Potch 수집 세션은 유지한다. */
-    fun finishTriggeredAlarm(alarmId: Int) {
-        val preferences = AlarmPreferences(context)
-        val targetTimeMillis = preferences.getScheduledTriggerTimeMillis()
-        cancelPendingIntents(alarmId)
-        preferences.clearScheduledTriggerTime()
-        PotchBleForegroundService.requestDisarmAlarmMonitoring(context, targetTimeMillis)
-    }
-
-    private fun cancelPendingIntents(alarmId: Int) {
-        targetPendingIntent(alarmId)?.let {
-            alarmManager.cancel(it)
-            it.cancel()
+    internal fun intent(booking: AlarmReservation, monitor: Boolean): Intent =
+        Intent(context, if (monitor) PotchAlarmMonitorReceiver::class.java else AlarmReceiver::class.java).apply {
+            action = if (monitor) ACTION_START_POTCH_MONITORING else ACTION_RING_ALARM
+            if (booking.token.isNotEmpty()) data = Uri.parse("sleeptandard://alarm/${booking.token}")
+            putExtra(EXTRA_RESERVATION, booking.token)
+            putExtra(EXTRA_ALARM_ID, booking.id)
+            putExtra(EXTRA_TARGET_TIME_MILLIS, booking.target)
         }
-        monitoringPendingIntent(alarmId)?.let {
-            alarmManager.cancel(it)
-            it.cancel()
-        }
-    }
 
-    private fun targetPendingIntent(alarm: Alarm): PendingIntent =
-        PendingIntent.getBroadcast(
-            context,
-            alarm.id,
-            createRingIntent(context, alarm).apply {
-                putExtra(EXTRA_TARGET_TIME_MILLIS, triggerTime)
-                putExtra(EXTRA_TRIGGER_SOURCE, TRIGGER_SOURCE_TARGET_TIME)
-            },
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-    private fun targetPendingIntent(alarmId: Int): PendingIntent? =
-        PendingIntent.getBroadcast(
-            context,
-            alarmId,
-            Intent(context, AlarmReceiver::class.java).apply { action = ACTION_RING_ALARM },
-            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
-        )
-
-    private fun monitoringPendingIntent(alarmId: Int, targetTimeMillis: Long): PendingIntent =
-        PendingIntent.getBroadcast(
-            context,
-            monitoringRequestCode(alarmId),
-            Intent(context, PotchAlarmMonitorReceiver::class.java).apply {
-                action = ACTION_START_POTCH_MONITORING
-                putExtra(EXTRA_ALARM_ID, alarmId)
-                putExtra(EXTRA_TARGET_TIME_MILLIS, targetTimeMillis)
-            },
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-    private fun monitoringPendingIntent(alarmId: Int): PendingIntent? =
-        PendingIntent.getBroadcast(
-            context,
-            monitoringRequestCode(alarmId),
-            Intent(context, PotchAlarmMonitorReceiver::class.java).apply {
-                action = ACTION_START_POTCH_MONITORING
-            },
-            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
-        )
+    private fun pending(booking: AlarmReservation, monitor: Boolean): PendingIntent =
+        PendingIntent.getBroadcast(context, if (monitor) monitoringRequestCode(booking.id) else booking.id,
+            intent(booking, monitor), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
 
     companion object {
         const val MONITORING_WINDOW_MINUTES = 20
-        const val POTCH_SCORE_THRESHOLD = 80.0
+        const val EXTRA_RESERVATION = "alarmReservation"
         const val ACTION_RING_ALARM = "com.leejang.sleeptandard.action.RING_ALARM"
         const val ACTION_START_POTCH_MONITORING =
             "com.leejang.sleeptandard.action.START_POTCH_ALARM_MONITORING"
         const val EXTRA_ALARM_ID = "alarmId"
         const val EXTRA_TARGET_TIME_MILLIS = "targetTimeMillis"
-        const val EXTRA_RINGTONE_URI = "ringtoneUri"
-        const val EXTRA_VOLUME = "volume"
-        const val EXTRA_VIBRATION_ENABLED = "vibrationEnabled"
-        const val EXTRA_TRIGGER_SOURCE = "triggerSource"
-        const val EXTRA_TRIGGER_SCORE = "triggerScore"
-        const val TRIGGER_SOURCE_POTCH_EARLY = "POTCH_EARLY"
-        const val TRIGGER_SOURCE_TARGET_TIME = "TARGET_TIME"
-
         const val MONITORING_WINDOW_MILLIS = MONITORING_WINDOW_MINUTES * 60_000L
         private const val MONITOR_REQUEST_CODE_OFFSET = 100_000
         private const val WTF_TAG = "WTF"
-
-        fun createRingIntent(context: Context, alarm: Alarm): Intent =
-            Intent(context, AlarmReceiver::class.java).apply {
-                action = ACTION_RING_ALARM
-                putExtra(EXTRA_ALARM_ID, alarm.id)
-                putExtra(EXTRA_RINGTONE_URI, alarm.ringtoneUri)
-                putExtra(EXTRA_VOLUME, alarm.volume)
-                putExtra(EXTRA_VIBRATION_ENABLED, alarm.vibrationEnabled)
-            }
 
         private fun monitoringRequestCode(alarmId: Int): Int =
             MONITOR_REQUEST_CODE_OFFSET + alarmId

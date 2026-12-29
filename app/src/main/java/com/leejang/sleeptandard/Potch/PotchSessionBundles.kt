@@ -31,6 +31,7 @@ internal const val POTCH_EVENT_HEADER =
 /** All v2 file writers and export snapshots share the same session lock. */
 internal object PotchSessionBundles {
     const val MODEL = "android_pre_aic"
+    const val ANDROID_AIC_MODEL = "androidAIC_v1.0"
     private const val MANIFEST = "manifest.json"
     private const val EVENTS = "events.csv"
     private const val RAW = "raw.bin"
@@ -261,10 +262,11 @@ internal object PotchSessionBundles {
     fun workingFile(sessionId: String?, filename: String): File? = active[sessionId]?.file(filename)?.takeIf(File::isFile)
 
     @Synchronized
-    fun outcome(context: Context, sessionId: String, update: (JSONObject) -> Unit) {
+    fun outcome(context: Context, sessionId: String, androidAic: Boolean = false, update: (JSONObject) -> Unit) {
         val bundle = find(context, sessionId) ?: return
         runCatching {
             update(bundle.outcome)
+            if (androidAic) bundle.manifest.getJSONObject("algorithm").put("model_id", ANDROID_AIC_MODEL)
             bundle.save()
             if (bundle.status in setOf("completed", "recovered")) PotchLogExporter.enqueueUpdated(context, "${bundle.directory.name}.zip")
         }.onFailure { Log.e(TAG, "Could not update outcome for $sessionId", it) }
@@ -345,6 +347,9 @@ internal object PotchSessionBundles {
                     }
                     "SMART_WAKE_TRIGGERED", "DEADLINE_ALARM_TRIGGERED" -> {
                         val code = fields[4]
+                        if (fields.getOrNull(5)?.substringBefore(',') == ANDROID_AIC_MODEL) {
+                            bundle.manifest.getJSONObject("algorithm").put("model_id", ANDROID_AIC_MODEL)
+                        }
                         bundle.outcome.put("trigger_code", code).put("trigger_ts_ms", at)
                             .put("trigger_kind", if (code == "SMART_WAKE_TRIGGERED") "Threshold" else "DeadlineFallback")
                     }

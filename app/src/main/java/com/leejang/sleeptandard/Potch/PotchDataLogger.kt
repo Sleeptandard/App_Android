@@ -2,6 +2,8 @@ package com.leejang.sleeptandard.Potch
 
 import android.content.ContentValues
 import android.content.Context
+import com.leejang.sleeptandard.Potch.aic.AicReception
+import android.os.SystemClock
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
@@ -299,8 +301,12 @@ class PotchDataLogger(context: Context, private val closedFileExporter: ((File) 
         writeRawRecord(phoneTimeMillis, RawFormat.LEGACY, record)
     }
 
+    @Volatile internal var aicReception: AicReception? = null
+
     @Synchronized
     internal fun logV640RawPacket(phoneTimeMillis: Long, rawPacket: ByteArray) {
+        // Active, CRC-checked packets also reach the observer when CSV recording is off.
+        aicReception?.recordPacket(rawPacket, SystemClock.elapsedRealtime())
         if (rawSessions.isEmpty()) return
         for (entry in rawSessions.values) {
             val session = entry.session

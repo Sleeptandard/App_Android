@@ -62,6 +62,7 @@ import com.leejang.sleeptandard.Potch.PotchBleState
 import com.leejang.sleeptandard.Potch.PotchBleViewModel
 import com.leejang.sleeptandard.Potch.PotchSensingState
 import com.leejang.sleeptandard.Potch.PotchServiceStateHolder
+import com.leejang.sleeptandard.Potch.aic.LiveAicStatus
 import com.leejang.sleeptandard.Potch.PotchV640Packet
 import com.leejang.sleeptandard.Potch.SensorData
 import com.leejang.sleeptandard.Potch.SleepStagePotch
@@ -323,6 +324,7 @@ fun ExperimentScreen(
         )
 
         if (showV640) {
+            LiveAicSummary()
             val waveforms = processorState.v640Waveforms
             val leadOff = electricalPacket?.leadOff == true
             V640WaveformCard(
@@ -361,6 +363,9 @@ fun ExperimentScreen(
         StabilitySection(stabilityState)
         PersonalBaselineSection(stabilityState, showV640)
 
+        SectionCard("androidAIC 로그") {
+            AicLogSection()
+        }
 
         LogFileSection(
             files = internalLogFiles,
@@ -628,7 +633,7 @@ private fun RespirationGraphCard(data: PpgRespirationGraphData) {
 
 @Composable
 private fun ArousalSection(state: ArousalState) {
-    SectionCard("각성도 분석 · Fixed Scoring") {
+    SectionCard("preAIC · 진단 전용") {
         ValueTile(
             title = "최종 Wake Score",
             value = "%.1f / 100".format(state.finalWakeScore),
@@ -1267,3 +1272,23 @@ private fun formatTime(millis: Long): String =
 private const val GREEN_SAMPLE_RATE_HZ = 128.0
 private const val GREEN_GRAPH_MAX_SAMPLES = 1280
 private const val ACCEL_LSB_PER_G = 8192.0
+
+@Composable
+private fun LiveAicSummary() {
+    val state by PotchServiceStateHolder.androidAic.collectAsState()
+    SectionCard("androidAIC v1.0 · 스마트 알람") {
+        StatusLine("각성지표 q", state.q?.let { "%.5f".format(it) } ?: "--")
+        StatusLine("조기 판단 역치", "q ≥ 0.14444")
+        StatusLine("SSE.jund", state.stage?.let { "$it · ${state.route} 경로" } ?: "--")
+        StatusLine("관측 시점", state.boundaryS?.let { "기록 ${it / 60}분 ${it % 60}초" } ?: "--")
+        StatusLine("상태", when (state.status) {
+            LiveAicStatus.IDLE -> "활성 신호 대기"
+            LiveAicStatus.PREPARING -> "첫 7분 수집 중"
+            LiveAicStatus.WARMING -> "연속 추정 ${state.consecutive}/10"
+            LiveAicStatus.READY -> "30초마다 갱신"
+            LiveAicStatus.INTERRUPTED -> "신호 연속성 확인 중"
+            LiveAicStatus.ABSTAIN -> "신호 품질로 추정 보류"
+            LiveAicStatus.NO_MODEL -> "모델 없음 또는 검증 실패"
+        })
+    }
+}

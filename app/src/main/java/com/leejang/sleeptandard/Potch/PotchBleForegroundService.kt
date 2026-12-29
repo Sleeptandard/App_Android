@@ -1,5 +1,9 @@
 package com.leejang.sleeptandard.Potch
 
+import com.leejang.sleeptandard.Potch.aic.AicModel
+import com.leejang.sleeptandard.Potch.aic.LiveAic
+import com.leejang.sleeptandard.Potch.aic.canObserveAic
+import java.io.IOException
 import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
@@ -20,6 +24,9 @@ import androidx.core.content.ContextCompat
 import com.leejang.sleeptandard.ClassFile.AlarmScheduler
 import com.leejang.sleeptandard.ClassFile.PotchPostAlarmStopReceiver
 import com.leejang.sleeptandard.ClassFile.PotchAlarmTriggerPolicy
+import com.leejang.sleeptandard.ClassFile.AlarmReceiver
+import com.leejang.sleeptandard.Potch.aic.Observation
+import com.leejang.sleeptandard.Potch.aic.AicLogFiles
 import com.leejang.sleeptandard.MainActivity
 import com.leejang.sleeptandard.Prefs.AlarmPreferences
 import com.leejang.sleeptandard.Potch.PotchBleManager
@@ -115,7 +122,7 @@ class PotchBleForegroundService : Service() {
         private const val EXTRA_RECOVERY_REVISION = "extra_recovery_revision"
         private const val EXTRA_RECOVERY_REQUESTED_AT = "extra_recovery_requested_at"
 
-        private var activeService: PotchBleForegroundService? = null
+        @Volatile private var activeService: PotchBleForegroundService? = null
 
         fun isSensingConnected(): Boolean = activeService?.let {
             !it.isStoppingService && it.bleManager?.state?.value?.isNotificationReady == true
@@ -279,19 +286,21 @@ class PotchBleForegroundService : Service() {
 
         private const val SERVICE_PREFS = "potch_service"
         private const val KEY_ALARM_MONITORING_ACTIVE = "alarm_monitoring_active"
+        private const val KEY_MONITORED_TOKEN = "monitored_token"
         private const val KEY_MONITORED_ALARM_ID = "monitored_alarm_id"
         private const val KEY_MONITORED_TARGET_TIME = "monitored_target_time"
         private const val KEY_ALARM_MONITOR_OWNS_SESSION = "alarm_monitor_owns_session"
 
         /** Avoid starting a stopped service merely to deliver a no-op stop command. */
-        fun requestStopAlarmMonitoring(context: android.content.Context, targetTimeMillis: Long) {
+        fun requestStopAlarmMonitoring(context: android.content.Context, targetTimeMillis: Long, token: String) {
             val service = activeService?.takeUnless { it.isStoppingService }
             if (service != null) {
-                service.stopAlarmMonitoring(targetTimeMillis)
+                service.stopAlarmMonitoring(targetTimeMillis, token)
                 return
             }
             val preferences = context.getSharedPreferences(SERVICE_PREFS, MODE_PRIVATE)
-            if (!preferences.getBoolean(KEY_ALARM_MONITORING_ACTIVE, false)) return
+            if (!preferences.getBoolean(KEY_ALARM_MONITORING_ACTIVE, false) ||
+                preferences.getString(KEY_MONITORED_TOKEN, "").orEmpty() != token) return
 
             val monitoredTarget = preferences.getLong(KEY_MONITORED_TARGET_TIME, 0L)
             if (targetTimeMillis > 0L && monitoredTarget != targetTimeMillis) return
@@ -299,16 +308,12 @@ class PotchBleForegroundService : Service() {
             preferences.edit {
                 remove(KEY_ALARM_MONITORING_ACTIVE)
                 remove(KEY_MONITORED_ALARM_ID)
+                remove(KEY_MONITORED_TOKEN)
                 remove(KEY_MONITORED_TARGET_TIME)
                 remove(KEY_ALARM_MONITOR_OWNS_SESSION)
             }
         }
 
-        /** 알람은 더 평가하지 않되, 해제 후 추가 수집을 위해 Potch 세션은 유지한다. */
-        fun requestDisarmAlarmMonitoring(
-            context: android.content.Context,
-            targetTimeMillis: Long,
-        ) = requestStopAlarmMonitoring(context, targetTimeMillis)
     }
 
     /**
@@ -322,6 +327,18 @@ class PotchBleForegroundService : Service() {
      * - 대용량 파일 저장 같은 작업은 별도로 Dispatchers.IO로 넘긴다.
      */
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val liveAic = LiveAic(SystemClock::elapsedRealtime, { state ->
+        if (activeService === this) PotchServiceStateHolder.updateAndroidAic(state)
+    }, onTrace = { status, obs, threshold, tick ->
+        val booking = alarmPrefs.scheduled()
+        if (booking != null && (obs == null || obs.readyMs >= booking.armedAt)) {
+            AicLogFiles.record(this, booking, if (obs == null) "STREAM" else "OBSERVATION",
+                status.name, obs, threshold, tick)
+        }
+    }, onObservation = { observation, threshold, tick ->
+        // Never prepare audio under the DP or live observation monitor.
+        serviceScope.launch(Dispatchers.Main) { evaluateAndroidAic(observation, threshold, tick) }
+    })
     private val alarmPrefs by lazy { AlarmPreferences(this) }
     private val debugLog by lazy { PotchDebugLog(this) }
     private val serviceInstance = UUID.randomUUID().toString()
@@ -360,7 +377,6 @@ class PotchBleForegroundService : Service() {
     private var lastRecoveryScanWait: Long? = null
     private var recoveryScan: Job? = null
     private var registerDeviceWhenReady = false
-    private var hasTriggeredCurrentAlarm = false
 
     // ── 추론 파이프라인 ────────────────────────────────────────────────
     // SSE 수면 단계 추론 파이프라인은 Potch510 데이터 포맷에 맞게 수정할 때까지 비활성화한다.
@@ -548,7 +564,7 @@ class PotchBleForegroundService : Service() {
                 val alarmId = intent.getIntExtra(AlarmScheduler.EXTRA_ALARM_ID, 0)
                 val targetTimeMillis =
                     intent.getLongExtra(AlarmScheduler.EXTRA_TARGET_TIME_MILLIS, 0L)
-                startAlarmMonitoring(alarmId, targetTimeMillis)
+                startAlarmMonitoring(alarmId, targetTimeMillis, intent.getStringExtra(AlarmScheduler.EXTRA_RESERVATION).orEmpty())
             }
 
             null -> {
@@ -621,6 +637,7 @@ class PotchBleForegroundService : Service() {
 
         // CSV 로그 저장 담당
         val logger = PotchDataLogger(applicationContext)
+        logger.aicReception = liveAic.reception
 
         // 안정 episode 후보와 개인 기준선을 앱 내부 SQLite에 저장한다.
         val stability = PotchStabilitySessions(applicationContext, logger)
@@ -647,6 +664,7 @@ class PotchBleForegroundService : Service() {
             onConnectedRssi = PotchServiceStateHolder::updateConnectedRssi,
             mayReconnect = { additionalSensing == null },
             onConnectionSessionEnded = {
+                liveAic.reset()
                 val tail = additionalSensing
                 serviceScope.launch(Dispatchers.Main.immediate) {
                     if (tail != null) {
@@ -665,10 +683,29 @@ class PotchBleForegroundService : Service() {
         stabilityCalculator = stability
         bleManager = manager
         serviceScope.launch(Dispatchers.Default) {
+            val bytes = try {
+                assets.open("androidAIC_v1.0.json").use { it.readBytes() }
+            } catch (_: IOException) {
+                null
+            }
+            liveAic.run(AicModel.load(bytes))
+        }
+        serviceScope.launch {
+            while (isActive) {
+                delay(1_000L)
+                liveAic.expireIfStalled()
+            }
+        }
+        serviceScope.launch(Dispatchers.Default) {
             var nextTick = SystemClock.elapsedRealtime() + 1_000L
             while (isActive) {
                 delay((nextTick - SystemClock.elapsedRealtime()).coerceAtLeast(1L))
-                processor.processV640Tick()
+                synchronized(processor) {
+                    val previousCount = processor.state.value.parsedSuperFrameCount
+                    val readyMs = System.currentTimeMillis()
+                    processor.processV640Tick()
+                    liveAic.afterTick(previousCount, processor.state.value, manager.state.value.canObserveAic, readyMs)
+                }
                 if (PotchServiceStateHolder.sensingState.value.hasAlarmRecording) manager.checkActiveStreaming()
                 val now = SystemClock.elapsedRealtime()
                 nextTick += 1_000L
@@ -782,6 +819,9 @@ class PotchBleForegroundService : Service() {
                 dataLogger?.logDebug(TAG, "BLE state: connected=${state.isConnected}, connecting=${state.isConnecting}, scanning=${state.isScanning}, reconnecting=${state.isReconnecting}, device=${state.deviceName}, log=${state.lastLog}, error=${state.lastError}")
 
                 // Service 내부 상태를 UI에서 볼 수 있게 공용 StateHolder에 전달
+                if (!state.canObserveAic) {
+                    liveAic.reset()
+                }
                 PotchServiceStateHolder.updateBleState(state)
                 stabilityCalculator?.onBleConnectionState(state.isConnected)
 
@@ -819,7 +859,6 @@ class PotchBleForegroundService : Service() {
             processor.state.collect { state ->
                 if (isStoppingService) return@collect
                 PotchServiceStateHolder.updateProcessorState(state)
-                evaluatePotchAlarm(state.arousalState.finalWakeScore)
 
                 // 새 SensorData가 파싱될 때마다 accumulator에 전달
                 /*
@@ -1159,6 +1198,7 @@ class PotchBleForegroundService : Service() {
                 stabilityCalculator?.checkpointLogWindow(boundary)
             }
         }
+        if (recordingId != trackedAlarmSessionId) liveAic.reset()
         trackedAlarmSessionId = recordingId
         logger.syncAlarmFiles(sessions)
         val closed = sessions.filter { it.phase == AlarmLogPhase.CLOSED }
@@ -1230,6 +1270,8 @@ class PotchBleForegroundService : Service() {
             "stopRequested=$stopRequested foreground=$isForeground sessionRunning=${isSessionRunning()}"
         )
         isStoppingService = true
+        dataLogger?.aicReception = null
+        liveAic.close()
         serviceScope.cancel()
         additionalSensing?.let {
             val store = AlarmLogSessionStore(this)
@@ -1462,13 +1504,12 @@ class PotchBleForegroundService : Service() {
             .getBoolean("session_running", false)
     }
 
-    private fun startAlarmMonitoring(alarmId: Int, targetTimeMillis: Long) {
+    private fun startAlarmMonitoring(alarmId: Int, targetTimeMillis: Long, token: String) {
         val alarmPreferences = AlarmPreferences(this)
         val now = System.currentTimeMillis()
         val isCurrentReservation =
-            alarmPreferences.isAlarmSet() &&
-                targetTimeMillis > now &&
-                alarmPreferences.getScheduledTriggerTimeMillis() == targetTimeMillis
+            targetTimeMillis > now &&
+                alarmPreferences.scheduled()?.matches(alarmId, targetTimeMillis, token) == true
 
         if (!isCurrentReservation) {
             Log.w(
@@ -1493,25 +1534,29 @@ class PotchBleForegroundService : Service() {
         val preferences = getSharedPreferences(SERVICE_PREFS, MODE_PRIVATE)
         val isSameMonitor =
             preferences.getBoolean(KEY_ALARM_MONITORING_ACTIVE, false) &&
+                preferences.getString(KEY_MONITORED_TOKEN, "").orEmpty() == token &&
                 preferences.getInt(KEY_MONITORED_ALARM_ID, 0) == alarmId &&
                 preferences.getLong(KEY_MONITORED_TARGET_TIME, 0L) == targetTimeMillis
 
         if (!isSameMonitor) {
             preferences.edit {
                 putBoolean(KEY_ALARM_MONITORING_ACTIVE, true)
+                putString(KEY_MONITORED_TOKEN, token)
                 putInt(KEY_MONITORED_ALARM_ID, alarmId)
                 putLong(KEY_MONITORED_TARGET_TIME, targetTimeMillis)
                 putBoolean(KEY_ALARM_MONITOR_OWNS_SESSION, false)
             }
         }
 
-        hasTriggeredCurrentAlarm = false
         isStoppingService = false
-        // Monitoring consumes already-received scores.
+        // Wait for a newly completed observation. Never replay the UI state.
         if (isForeground) updateNotification("Potch 각성점수 모니터링 중")
         else promoteToForeground("Potch 각성점수 모니터링 중")
         PotchServiceStateHolder.setSensingState(hasAlarmRecording(), additionalSensing != null)
         PotchSleepRecovery.currentSession(this)?.let { resumeSleepConnection(it, PotchRecoveryTrace("wake_window")) }
+        alarmPreferences.scheduled()?.let {
+            AicLogFiles.record(this, it, "MONITOR_STARTED", PotchServiceStateHolder.androidAic.value.status.name)
+        }
         Log.i(TAG, "Potch alarm monitoring armed: alarmId=$alarmId target=$targetTimeMillis")
         Log.i(
             "WTF",
@@ -1520,9 +1565,10 @@ class PotchBleForegroundService : Service() {
         )
     }
 
-    private fun stopAlarmMonitoring(expectedTargetTimeMillis: Long) {
+    private fun stopAlarmMonitoring(expectedTargetTimeMillis: Long, token: String) {
         val preferences = getSharedPreferences(SERVICE_PREFS, MODE_PRIVATE)
-        if (!preferences.getBoolean(KEY_ALARM_MONITORING_ACTIVE, false)) return
+        if (!preferences.getBoolean(KEY_ALARM_MONITORING_ACTIVE, false) ||
+                preferences.getString(KEY_MONITORED_TOKEN, "").orEmpty() != token) return
 
         val monitoredTarget = preferences.getLong(KEY_MONITORED_TARGET_TIME, 0L)
         if (expectedTargetTimeMillis > 0L && expectedTargetTimeMillis != monitoredTarget) return
@@ -1536,53 +1582,47 @@ class PotchBleForegroundService : Service() {
         preferences.edit {
             remove(KEY_ALARM_MONITORING_ACTIVE)
             remove(KEY_MONITORED_ALARM_ID)
+            remove(KEY_MONITORED_TOKEN)
             remove(KEY_MONITORED_TARGET_TIME)
             remove(KEY_ALARM_MONITOR_OWNS_SESSION)
         }
-        hasTriggeredCurrentAlarm = false
 
         updateNotification("Potch 데이터 수신 중")
     }
 
-    private fun evaluatePotchAlarm(finalWakeScore: Double) {
-        if (hasTriggeredCurrentAlarm || !isAlarmMonitoringActive()) return
-
-        val preferences = getSharedPreferences(SERVICE_PREFS, MODE_PRIVATE)
-        val targetTimeMillis = preferences.getLong(KEY_MONITORED_TARGET_TIME, 0L)
-        val alarmPreferences = AlarmPreferences(this)
-
-        if (
-            alarmPreferences.getScheduledTriggerTimeMillis() != targetTimeMillis ||
-            !alarmPreferences.isAlarmSet()
-        ) {
-            stopAlarmMonitoring(targetTimeMillis)
-            return
+    private suspend fun evaluateAndroidAic(observation: Observation, threshold: Double, tickMs: Long) {
+        val booking = alarmPrefs.scheduled() ?: return
+        if (booking.token.isEmpty() || observation.readyMs < booking.armedAt) return
+        fun decision(reason: String) = AicLogFiles.record(
+            this, booking, "DECISION", reason, observation, threshold, tickMs)
+        if (alarmPrefs.attempted(booking)) return decision("ALREADY_ATTEMPTED")
+        val monitor = getSharedPreferences(SERVICE_PREFS, MODE_PRIVATE)
+        fun current() = activeService === this && !isStoppingService &&
+            bleManager?.state?.value?.canObserveAic == true && liveAic.isCurrent(observation) &&
+            alarmPrefs.scheduled() == booking && isAlarmMonitoringActive() &&
+            monitor.getString(KEY_MONITORED_TOKEN, null) == booking.token &&
+            monitor.getInt(KEY_MONITORED_ALARM_ID, 0) == booking.id &&
+            monitor.getLong(KEY_MONITORED_TARGET_TIME, 0L) == booking.target
+        if (!current()) return decision(when {
+            observation.readyMs < booking.target - AlarmScheduler.MONITORING_WINDOW_MILLIS -> "BEFORE_WINDOW"
+            System.currentTimeMillis() >= booking.target -> "DEADLINE_DUE"
+            !liveAic.isCurrent(observation) -> "OBSERVATION_EXPIRED"
+            bleManager?.state?.value?.canObserveAic != true -> "INACTIVE_STREAM"
+            else -> "MONITOR_NOT_ACTIVE"
+        })
+        val alarm = alarmPrefs.loadAlarm()
+        if (!alarm.vibrationEnabled && (alarm.volume <= 0 || alarm.ringtoneUri.isBlank())) return decision("OUTPUT_DISABLED")
+        runCatching {
+            PotchAlarmTriggerPolicy.dispatch(
+                booking, observation, threshold, tickMs, System::currentTimeMillis,
+                SystemClock::elapsedRealtime, ::current, { alarmPrefs.markAttempt(booking) }, ::decision
+            ) { valid ->
+                AlarmReceiver.tryEarly(this, booking, valid)
+            }
+        }.onFailure {
+            decision("EARLY_ERROR")
+            Log.e(TAG, "androidAIC early delivery failed", it)
         }
-
-        if (
-            !PotchAlarmTriggerPolicy.shouldTrigger(
-                score = finalWakeScore,
-                nowMillis = System.currentTimeMillis(),
-                targetTimeMillis = targetTimeMillis
-            )
-        ) {
-            return
-        }
-
-        hasTriggeredCurrentAlarm = true
-        val alarm = alarmPreferences.loadAlarm()
-        Log.i(TAG, "Potch early alarm triggered: score=$finalWakeScore target=$targetTimeMillis")
-        Log.i(
-            "WTF",
-            "Potch 조기 알람 조건 충족: finalWakeScore=$finalWakeScore, " +
-                "threshold=${AlarmScheduler.POTCH_SCORE_THRESHOLD}, targetTimeMillis=$targetTimeMillis"
-        )
-        dataLogger?.logDebug(
-            TAG,
-            "Potch early alarm triggered: score=$finalWakeScore target=$targetTimeMillis",
-            "I"
-        )
-        AlarmScheduler(this).triggerFromPotch(alarm, targetTimeMillis, finalWakeScore)
     }
 
     private fun isAlarmMonitoringActive(): Boolean =

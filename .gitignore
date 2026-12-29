@@ -55,3 +55,6 @@ out/
 
 # local.properties
 local.properties
+
+# Local research model supplied by RawdataAnalyzer (debug builds only)
+/app/src/debug/assets/androidAIC_v1.0.json

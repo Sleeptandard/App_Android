@@ -47,6 +47,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.leejang.sleeptandard.ClassFile.AlarmPlayer
+import com.leejang.sleeptandard.Potch.aic.AicLogFiles
 import com.leejang.sleeptandard.ClassFile.AlarmScheduler
 import com.leejang.sleeptandard.ClassFile.PotchPostAlarmStopReceiver
 import com.leejang.sleeptandard.Prefs.AlarmPreferences
@@ -66,6 +67,10 @@ class AlarmRingActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         val alarmPrefs = AlarmPreferences(this)
+        if (!alarmPrefs.ownsRing(intent.getStringExtra(AlarmScheduler.EXTRA_RESERVATION))) {
+            finish()
+            return
+        }
         alarmId = intent.getIntExtra("alarmId", 0)
         Log.i(
             WTF_TAG,
@@ -91,11 +96,23 @@ class AlarmRingActivity : ComponentActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (!AlarmPreferences(this).ownsRing(intent.getStringExtra(AlarmScheduler.EXTRA_RESERVATION))) return
+        setIntent(intent)
+        alarmId = intent.getIntExtra("alarmId", 0)
+        isAlarmFinishInProgress = false
+    }
+
     private fun stopAlarmAndFinish() {
         if (isAlarmFinishInProgress) return
         isAlarmFinishInProgress = true
 
         val alarmPrefs = AlarmPreferences(this)
+        if (!alarmPrefs.ownsRing(intent.getStringExtra(AlarmScheduler.EXTRA_RESERVATION))) {
+            finish()
+            return
+        }
         Log.i(
             WTF_TAG,
             "stopAlarmAndFinish 시작: alarmId=$alarmId, hasAlarm=${alarmPrefs.isAlarmSet()}, " +
@@ -104,30 +121,18 @@ class AlarmRingActivity : ComponentActivity() {
 
         // 1) 소리/진동 정지
         AlarmPlayer.stop()
+        alarmPrefs.ringingBooking()?.let { AicLogFiles.record(this, it, "DISMISSED") }
         Log.i(WTF_TAG, "알람이 종료되었음.")
 
         // 2) 알림 제거
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.cancel(alarmId)
 
-        // 3) 알람 예약은 정리하되 Potch 수집은 유지한다.
-        try {
-            val currentAlarm = alarmPrefs.loadAlarm()
-            AlarmScheduler(this).finishTriggeredAlarm(currentAlarm.id)
-            Log.i(
-                WTF_TAG,
-                "AlarmScheduler.finishTriggeredAlarm 완료: alarmId=${currentAlarm.id}, " +
-                    "hasAlarm=${alarmPrefs.isAlarmSet()}"
-            )
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to cancel Potch alarm reservations", e)
-        }
+        // The receiver has already cleaned up only the booking that rang.
+        val reviewSessionId = runCatching {
+            PotchPostAlarmStopReceiver.schedule(this, alarmId, intent.getStringExtra("logSessionId"))
+        }.onFailure { Log.w(TAG, "Post-alarm sensing unavailable", it) }.getOrNull()
 
-        // 해제 시점부터 추가 센싱 유예를 적용한 뒤 로그를 마감한다.
-        val reviewSessionId = PotchPostAlarmStopReceiver.schedule(this, alarmId, intent.getStringExtra("logSessionId"))
-
-        // MainActivity가 새 Intent를 처리하기 전에 알람 상태를 먼저 확정한다.
-        alarmPrefs.setAlarmRinging(false)
         alarmPrefs.clearAlarm()
         Log.i(
             WTF_TAG,

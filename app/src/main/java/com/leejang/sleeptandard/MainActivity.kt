@@ -31,6 +31,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import com.leejang.sleeptandard.ViewModel.ProfileInsert
 import io.github.jan.supabase.postgrest.postgrest
 import kotlinx.coroutines.Dispatchers
@@ -198,9 +199,12 @@ class MainActivity : ComponentActivity() {
                 "initialAlarm=${alarmPrefs.loadAlarm().hour}:${alarmPrefs.loadAlarm().minute}"
         )
 
-        if (redirectToAlarmRingIfNeeded()) {
-            openScreenFromNotification = null
-            Log.i(WTF_TAG, "MainActivity.onCreate: 알람 울림 중이므로 AlarmRingActivity 실행")
+        lifecycleScope.launch {
+            repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.RESUMED) {
+                alarmPrefs.observeRinging().collect { ringing ->
+                    if (ringing && redirectToAlarmRingIfNeeded()) openScreenFromNotification = null
+                }
+            }
         }
 
         // [안전망] 앱 실행 시 미전송 CSV 파일 자동 재업로드
@@ -294,6 +298,7 @@ class MainActivity : ComponentActivity() {
         startActivity(
             Intent(this, AlarmRingActivity::class.java).apply {
                 putExtra("alarmId", alarm.id)
+                putExtra(com.leejang.sleeptandard.ClassFile.AlarmScheduler.EXTRA_RESERVATION, alarmPreferences.token())
                 addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             }
         )

@@ -69,6 +69,8 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -111,6 +113,7 @@ fun PotchScreen(
     var permissionDenied by remember { mutableStateOf(false) }
     var unpairAddress by rememberSaveable { mutableStateOf<String?>(null) }
     var showLogFiles by rememberSaveable { mutableStateOf(false) }
+    var showAicLogs by rememberSaveable { mutableStateOf(false) }
     val isPotchConnected = bleState.isConnected || bleState.isNotificationReady
     val canShowWaveforms = bleState.isNotificationReady && bleState.v640SensorMode != null
     val canShowUnpair = bleState.isNotificationReady && bleState.v640SensorMode != null &&
@@ -281,7 +284,9 @@ fun PotchScreen(
                 PotchShortcutButton("업데이트 하러가기", Modifier.weight(1f)) { }
             }
 
-            Spacer(Modifier.height(54.dp))
+            Spacer(Modifier.height(12.dp))
+            PotchShortcutButton("androidAIC 로그", Modifier.fillMaxWidth()) { showAicLogs = true }
+            Spacer(Modifier.height(24.dp))
 
             Column(modifier = Modifier.fillMaxWidth()) {
                 Row(
@@ -396,6 +401,33 @@ fun PotchScreen(
 
     if (showLogFiles) {
         PotchLogFilesDialog(potchViewModel) { showLogFiles = false }
+    }
+    if (showAicLogs) {
+        Dialog(
+            onDismissRequest = { showAicLogs = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(16.dp)
+                    .background(Color(0xFF151E2C), RoundedCornerShape(20.dp))
+                    .padding(16.dp)
+            ) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text("androidAIC 로그", Modifier.weight(1f), color = Color.White, fontSize = 18.sp)
+                    TextButton(onClick = { showAicLogs = false }) {
+                        Text("닫기", color = Color(0xFF90C9FF))
+                    }
+                }
+                Column(
+                    modifier = Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    AicLogSection()
+                }
+            }
+        }
     }
 
     unpairAddress?.let { address ->

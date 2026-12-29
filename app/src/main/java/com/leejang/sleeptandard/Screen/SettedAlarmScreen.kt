@@ -83,6 +83,7 @@ fun SettedAlarmScreen(
     potchViewModel: PotchBleViewModel = viewModel(),
 ) {
     val context = LocalContext.current
+    val displayedBooking = androidx.compose.runtime.remember { AlarmPreferences(context).scheduled() }
     val alarm = alarmViewModel.alarm
     val processorState by potchViewModel.processorState.collectAsState()
     val isPotchBatteryLow = processorState.lastParsedData
@@ -185,15 +186,8 @@ fun SettedAlarmScreen(
                 .clip(RoundedCornerShape(100.dp))
                 .background(color = Color.White)
                 .clickable {
-                    // 1) 알람 스케줄 취소
-                    scheduler.cancel(alarmViewModel.alarm)
-
-                    // 2) SharedPreferences 플래그/값 삭제
-                    val alarmPrefs = AlarmPreferences(context)
-                    alarmPrefs.clearAlarm()
-
-                    // 3) 네비게이션 처리
-                    onTurnAlarmOff()
+                    val booking = displayedBooking ?: return@clickable
+                    if (scheduler.cancel(booking)) onTurnAlarmOff()
                 },
             contentAlignment = Alignment.Center
         ){

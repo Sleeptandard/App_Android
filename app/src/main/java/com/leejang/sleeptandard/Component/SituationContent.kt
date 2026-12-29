@@ -252,7 +252,7 @@ fun SituationContent(
                             selectedVibrationEnabled,
                             selectedVolume
                         )
-                        scheduler.schedule(alarmViewModel.alarm)
+                        if (!scheduler.schedule(alarmViewModel.alarm)) return@Button
 
                         onClickConfirm()
                     },
@@ -316,7 +316,7 @@ fun SituationContent(
                             selectedVibrationEnabled,
                             selectedVolume
                         )
-                        scheduler.schedule(alarmViewModel.alarm)
+                        if (!scheduler.schedule(alarmViewModel.alarm)) return@Button
 
                         onClickConfirm()
                     },
@@ -445,7 +445,7 @@ fun SituationContent(
                                 selectedVibrationEnabled,
                                 selectedVolume
                             )
-                            scheduler.schedule(alarmViewModel.alarm)
+                            if (!scheduler.schedule(alarmViewModel.alarm)) return@Button
 
                             onClickConfirm()
 

@@ -334,6 +334,8 @@ class PotchLogLifecycleTest {
         val alarm = alarmPrefs.loadAlarm()
         val now = System.currentTimeMillis()
         val target = now + 600_000L
+        val booking = com.leejang.sleeptandard.ClassFile.AlarmReservation(alarm.id, target,
+            java.util.UUID.randomUUID().toString(), now)
         fun notification() = manager.activeNotifications.find { it.id == 3001 }?.notification
         @Suppress("DEPRECATION")
         fun serviceIsRunning() = activityManager.getRunningServices(Int.MAX_VALUE).any {
@@ -350,11 +352,11 @@ class PotchLogLifecycleTest {
 
         try {
             instrumentation.runOnMainSync {
-                alarmPrefs.saveAlarm(alarm, target)
+                assertTrue(alarmPrefs.activate(alarm, booking))
                 // Model a running alarm so the no-packet bundle survives the short-session quarantine.
                 val scheduled = store.schedule(alarm.id, target, now - 15_000L, connected = false)
                 PotchSessionEvents(app).alarmSet(scheduled, "", false)
-                PotchAlarmMonitorReceiver.startMonitoring(app, alarm.id, target)
+                PotchAlarmMonitorReceiver.startMonitoring(app, booking)
             }
             await("Scheduled alarm service should post a foreground notification") { notification() != null }
             assertTrue(notification()?.actions.isNullOrEmpty())
@@ -364,7 +366,7 @@ class PotchLogLifecycleTest {
             }
             val debugFile = requireNotNull(PotchSessionBundles.workingFile(sessionId, "debug.log"))
             instrumentation.runOnMainSync {
-                PotchBleForegroundService.requestStopAlarmMonitoring(app, target)
+                PotchBleForegroundService.requestStopAlarmMonitoring(app, target, booking.token)
                 alarmPrefs.clearAlarm()
                 // The emulator has no Potch. Feed the service a persisted additional-sensing transition.
                 val tail = requireNotNull(store.cancel(target, connected = true))
@@ -394,7 +396,7 @@ class PotchLogLifecycleTest {
         } finally {
             instrumentation.runOnMainSync {
                 app.stopService(Intent(app, PotchBleForegroundService::class.java))
-                PotchBleForegroundService.requestStopAlarmMonitoring(app, target)
+                PotchBleForegroundService.requestStopAlarmMonitoring(app, target, booking.token)
                 store.cancel(target)
                 store.load().filter { it.isAdditionalSensing }.forEach {
                     PotchBleForegroundService.finishAdditionalSensing(app, it.id, it.revision, immediate = true)

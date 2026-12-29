@@ -313,8 +313,7 @@ fun HomeScreen(
             vibrationEnabled = selectedVibrationEnabled,
             volume = selectedVolume,
         )
-        scheduler.schedule(alarmViewModel.alarm)
-        alarmPrefs.saveAlarm(alarmViewModel.alarm)
+        if (!scheduler.schedule(alarmViewModel.alarm)) return
         onClickConfirm()
     }
 

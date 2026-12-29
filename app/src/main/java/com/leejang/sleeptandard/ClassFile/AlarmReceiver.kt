@@ -1,6 +1,8 @@
 package com.leejang.sleeptandard.ClassFile
 
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import android.content.BroadcastReceiver
 import android.app.Notification
 import android.app.NotificationChannel
@@ -9,10 +11,13 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
-import android.media.AudioManager
 import android.media.MediaPlayer
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import java.util.concurrent.atomic.AtomicBoolean
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -20,155 +25,215 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.leejang.sleeptandard.AlarmRingActivity
 import com.leejang.sleeptandard.Potch.PotchDebugLog
+import com.leejang.sleeptandard.Potch.aic.AicLogFiles
 import com.leejang.sleeptandard.Potch.AlarmLogSessionStore
 import com.leejang.sleeptandard.Prefs.AlarmPreferences
 import com.leejang.sleeptandard.Potch.PotchSleepRecovery
 import com.leejang.sleeptandard.Potch.PotchSessionEvents
 import com.leejang.sleeptandard.R
 
-private const val ALARM_CHANNEL_ID = "alarm_channel"
+private const val ALARM_CHANNEL_ID = "alarm_output_v2"
 private const val WTF_TAG = "WTF"
 
-// 소리/진동을 Activity에서도 끌 수 있도록 전역으로 관리하는 객체
+internal val Alarm.hasAudio: Boolean get() = ringtoneUri.isNotBlank() && volume > 0
+
+internal data class AlarmOutput(val audio: Boolean, val vibration: Boolean, val audioMs: Long?, val vibrationMs: Long?)
+
 object AlarmPlayer {
     private var mediaPlayer: MediaPlayer? = null
     private var vibrator: Vibrator? = null
 
-    fun start(context: Context, ringtoneUriString: String?, vibrationEnabled: Boolean, volume: Int) {
+    private val attributes by lazy {
+        AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build()
+    }
 
-        // AlarmReceiver.kt 의 AlarmPlayer.start 내부
-        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        // 시스템의 알람 볼륨을 적절한 수준(예: 최대의 70%)으로 먼저 맞춘 뒤 재생
-        val systemMax = (audioManager.getStreamMaxVolume(AudioManager.STREAM_ALARM) * 0.7f).toInt()
-        audioManager.setStreamVolume(AudioManager.STREAM_ALARM, systemMax, 0)
-
-        stop() // ✅ 기존에 울리고 있다면 중지하고 새로 시작
-
-        // 1. 🔔 소리 재생 로직 수정
-        // ringtoneUriString이 비어있지 않을 때만 MediaPlayer를 초기화하고 재생합니다.
-        if (!ringtoneUriString.isNullOrEmpty()) {
-            try {
-                val uri = Uri.parse(ringtoneUriString)
-                mediaPlayer = MediaPlayer().apply {
-                    setDataSource(context, uri)
-                    setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_ALARM)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                            .build()
-                    )
-                    isLooping = true
-                    prepare()
-
-                    val volumeRatio = volume.toFloat() / 15f
-                    setVolume(volumeRatio, volumeRatio)
-                    start()
-                }
-            } catch (e: Exception) {
-                Log.e("AlarmPlayer", "알람음 재생 실패: ${e.message}")
-                // 예외 발생 시에도 기본음을 울리지 않으려면 여기서 아무것도 하지 않습니다.
-            }
-        } else {
-            Log.d("AlarmPlayer", "무음 설정됨: 소리 재생을 건너뜁니다.")
+    internal fun prepare(context: Context, alarm: Alarm): MediaPlayer? {
+        if (!alarm.hasAudio) return null
+        var player: MediaPlayer? = null
+        return try {
+            player = MediaPlayer()
+            player.setDataSource(context, Uri.parse(alarm.ringtoneUri))
+            player.setAudioAttributes(attributes)
+            player.isLooping = true
+            val volume = alarm.volume.coerceIn(0, 15) / 15f
+            player.setVolume(volume, volume)
+            player.prepare()
+            player
+        } catch (failure: Exception) {
+            player?.release()
+            Log.w("AlarmPlayer", "Cannot prepare alarm sound", failure)
+            null
         }
+    }
 
-        // 2. 📳 진동 (기존 로직 유지)
-        // AlarmPlayer.start 내부의 진동 로직 수정
-        if (vibrationEnabled) {
-            vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                val vm = context.getSystemService(VibratorManager::class.java)
-                vm.defaultVibrator
+    internal fun releaseUnused(player: MediaPlayer?) {
+        if (mediaPlayer !== player) player?.release()
+    }
+
+    internal fun start(context: Context, alarm: Alarm, player: MediaPlayer?, allowed: () -> Boolean): AlarmOutput {
+        var audioMs: Long? = null
+        var vibrationMs: Long? = null
+        val audio = player != null && runCatching {
+            if (!allowed()) return@runCatching false
+            // Preserve the app's alarm-stream level only for an enabled sound.
+            val audioManager = context.getSystemService(AudioManager::class.java)
+            val level = (audioManager.getStreamMaxVolume(AudioManager.STREAM_ALARM) * 0.7f).toInt()
+            runCatching { audioManager.setStreamVolume(AudioManager.STREAM_ALARM, level, 0) }
+            if (audioManager.getStreamVolume(AudioManager.STREAM_ALARM) <= 0 || !allowed()) {
+                return@runCatching false
+            }
+            player.start()
+            if (!player.isPlaying) return@runCatching false
+            audioMs = System.currentTimeMillis()
+            mediaPlayer = player
+            true
+        }.onFailure { Log.e("AlarmPlayer", "Audio output failed", it) }.getOrDefault(false)
+
+        val vibration = alarm.vibrationEnabled && runCatching {
+            val device = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                context.getSystemService(VibratorManager::class.java).defaultVibrator
             } else {
                 @Suppress("DEPRECATION")
                 context.getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
             }
-
-            // 알람 전용 속성 설정
-            val alarmAttributes = AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_ALARM) // 알람 용도로 명시
-                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                .build()
-
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val effect = VibrationEffect.createWaveform(
-                    longArrayOf(0, 1000, 500, 1000),
-                    intArrayOf(0, 255, 0, 255),
-                    0 // 반복
-                )
-                // attributes를 함께 전달하여 시스템 설정을 우회
-                vibrator?.vibrate(effect, alarmAttributes)
-            } else {
-                @Suppress("DEPRECATION")
-                vibrator?.vibrate(longArrayOf(0, 600, 400), 0)
-            }
-        }
+            if (!device.hasVibrator() || (!audio && !allowed())) return@runCatching false
+            val effect = VibrationEffect.createWaveform(longArrayOf(0, 1000, 500, 1000),
+                intArrayOf(0, 255, 0, 255), 0)
+            device.vibrate(effect, attributes)
+            vibrationMs = System.currentTimeMillis()
+            vibrator = device
+            true
+        }.onFailure { Log.e("AlarmPlayer", "Vibration request failed", it) }.getOrDefault(false)
+        return AlarmOutput(audio, vibration, audioMs, vibrationMs)
     }
 
     fun stop() {
-        // ✅ 소리 정지 및 메모리 해제
-        mediaPlayer?.stop()
-        mediaPlayer?.release()
+        runCatching { mediaPlayer?.release() }
         mediaPlayer = null
-
-        // ✅ 진동 정지 및 초기화
-        vibrator?.cancel()
+        runCatching { vibrator?.cancel() }
         vibrator = null
     }
 }
 
 class AlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        val ringtoneUriString = intent.getStringExtra(AlarmScheduler.EXTRA_RINGTONE_URI)
-        val vibrationEnabled =
-            intent.getBooleanExtra(AlarmScheduler.EXTRA_VIBRATION_ENABLED, true)
-        val alarmId = intent.getIntExtra(AlarmScheduler.EXTRA_ALARM_ID, 0)
-        val volume = intent.getIntExtra(AlarmScheduler.EXTRA_VOLUME, 10)
-        val targetTimeMillis =
-            intent.getLongExtra(AlarmScheduler.EXTRA_TARGET_TIME_MILLIS, 0L)
-        val triggerSource =
-            intent.getStringExtra(AlarmScheduler.EXTRA_TRIGGER_SOURCE) ?: "UNKNOWN"
-
-        Log.i(
-            WTF_TAG,
-            "AlarmReceiver.onReceive: action=${intent.action}, alarmId=$alarmId, " +
-                "triggerSource=$triggerSource, targetTimeMillis=$targetTimeMillis, " +
-                "hasAlarm=${AlarmPreferences(context).isAlarmSet()}, " +
-                "pid=${android.os.Process.myPid()}"
-        )
-
-        AlarmPreferences(context).setAlarmRinging(true)
-        val logSessionId = AlarmLogSessionStore(context).ring(alarmId, targetTimeMillis)
-
-        // Whether this is the target-time fallback or an early Potch trigger,
-        // make both exact-alarm reservations disappear before ringing.
-        AlarmScheduler(context).completeTriggeredAlarm(alarmId, targetTimeMillis)
-        PotchSleepRecovery.syncObservation(context)
-
-        // 1) 소리/진동 시작 (Activity가 안 떠도 최소한 울리게)
-        AlarmPlayer.start(context, ringtoneUriString, vibrationEnabled, volume)
-        val actualRingTimeMillis = System.currentTimeMillis()
-        val alarmType = when (triggerSource) {
-            AlarmScheduler.TRIGGER_SOURCE_POTCH_EARLY -> "각성 알람"
-            AlarmScheduler.TRIGGER_SOURCE_TARGET_TIME -> "정시 알람"
-            // 앱 업데이트 전에 예약된 정시 PendingIntent와의 호환 처리.
-            else -> if (targetTimeMillis > 0L) "정시 알람" else "각성 알람"
+        if (intent.action != AlarmScheduler.ACTION_RING_ALARM) return
+        val booking = AlarmPreferences(context).scheduled() ?: return
+        if (!booking.matches(intent.getIntExtra(AlarmScheduler.EXTRA_ALARM_ID, 0),
+                intent.getLongExtra(AlarmScheduler.EXTRA_TARGET_TIME_MILLIS, 0L),
+                intent.getStringExtra(AlarmScheduler.EXTRA_RESERVATION))) return
+        if (intent.getStringExtra("triggerSource") == "POTCH_EARLY") return
+        if (System.currentTimeMillis() < booking.target) {
+            // The wall clock may have moved back after the one-shot intent was sent.
+            runCatching { AlarmScheduler(context).scheduleDeadline(booking) }
+                .onFailure { Log.e(WTF_TAG, "Could not restore deadline after clock change", it) }
+            return
         }
+        AicLogFiles.record(context, booking, "DEADLINE_RECEIVED",
+            if (AlarmPreferences(context).attempted(booking)) "EARLY_INCOMPLETE" else "NO_EARLY_REQUEST")
+        val player = AlarmPlayer.prepare(context, AlarmPreferences(context).loadAlarm())
+        try {
+            deliver(context, booking, false, player) { true }
+        } finally {
+            AlarmPlayer.releaseUnused(player)
+            // Keep the process alive until the queued deadline events are flushed.
+            goAsync()?.let { pending ->
+                val finished = AtomicBoolean()
+                fun finishOnce() {
+                    if (finished.compareAndSet(false, true)) pending.finish()
+                }
+                Handler(Looper.getMainLooper()).postDelayed({ finishOnce() }, 1_500L)
+                AicLogFiles.afterWrites(::finishOnce)
+            }
+        }
+    }
+
+    companion object {
+        // Direct main-thread handoff avoids relying on an asynchronous early broadcast.
+        internal suspend fun tryEarly(context: Context, booking: AlarmReservation, valid: () -> Boolean): Boolean {
+            val prefs = AlarmPreferences(context)
+            if (prefs.scheduled() != booking || !valid()) return false
+            val alarm = prefs.loadAlarm()
+            var player: MediaPlayer? = null
+            try {
+                // A slow content provider must not block the exact alarm receiver on Main.
+                if (alarm.hasAudio) withContext(Dispatchers.IO) {
+                    player = AlarmPlayer.prepare(context, alarm)
+                }
+                return AlarmReceiver().deliver(context, booking, true, player, valid)
+            } finally {
+                AlarmPlayer.releaseUnused(player)
+            }
+        }
+    }
+
+    /** Both entry points run on Android's main thread. A stale broadcast cannot replace the owner. */
+    private fun deliver(context: Context, booking: AlarmReservation, early: Boolean, player: MediaPlayer?, valid: () -> Boolean): Boolean {
+        val prefs = AlarmPreferences(context)
+        fun allowed() = prefs.scheduled() == booking && valid() &&
+            (!early || (booking.token.isNotEmpty() && prefs.attempted(booking) &&
+                System.currentTimeMillis() in (booking.target - AlarmScheduler.MONITORING_WINDOW_MILLIS) until booking.target))
+        if (!allowed()) return false
+        val alarm = prefs.loadAlarm()
+        val mode = if (early) "EARLY" else "DEADLINE"
+        val output = AlarmPlayer.start(context, alarm, player, ::allowed)
+        AicLogFiles.record(context, booking, "OUTPUT", mode,
+            audio = output.audio, vibration = output.vibration,
+            audioMs = output.audioMs, vibrationMs = output.vibrationMs)
+        if (!PotchAlarmTriggerPolicy.shouldComplete(early, output.audio, output.vibration)) {
+            Log.w(WTF_TAG, "Early output failed. Exact alarm remains scheduled.")
+            return false
+        }
+        val actualRingTimeMillis = System.currentTimeMillis()
+        val alarmId = booking.id
+        if (!prefs.startRinging(booking, early)) {
+            AlarmPlayer.stop()
+            AicLogFiles.record(context, booking, "RING_NOT_COMMITTED", mode)
+            return false
+        }
+        AicLogFiles.record(context, booking, "RING_STATE", mode, at = actualRingTimeMillis)
+        Log.i(WTF_TAG, "Alarm early=$early audio=${output.audio} vibration=${output.vibration}")
+        runCatching { AlarmScheduler(context).remove(booking) }
+            .onFailure { Log.w(WTF_TAG, "Alarm cleanup failed", it) }
+        val logSessionId = runCatching {
+            AlarmLogSessionStore(context).ring(alarmId, booking.target)
+        }.getOrNull()
+        runCatching {
+            PotchSleepRecovery.syncObservation(context)
+            record(context, logSessionId, early, booking.token.isNotEmpty(), actualRingTimeMillis)
+        }.onFailure { Log.w(WTF_TAG, "Alarm log unavailable", it) }
+        runCatching { notifyUser(context, booking, logSessionId) }
+            .onSuccess { AicLogFiles.record(context, booking, "NOTIFICATION_REQUESTED", mode) }
+            .onFailure {
+                AicLogFiles.record(context, booking, "NOTIFICATION_FAILED", mode)
+                Log.e(WTF_TAG, "Ring notification unavailable", it)
+            }
+        return true
+    }
+
+    private fun record(context: Context, logSessionId: String?, early: Boolean, androidAic: Boolean, actualRingTimeMillis: Long) {
+        val alarmType = if (early) "각성 알람" else "정시 알람"
         val recorded = logSessionId?.let {
             val events = PotchSessionEvents(context)
-            val saved = events.ring(it, alarmType == "각성 알람", actualRingTimeMillis,
-                intent.getDoubleExtra(AlarmScheduler.EXTRA_TRIGGER_SCORE, Double.NaN).takeIf(Double::isFinite))
+            val saved = events.ring(it, early, actualRingTimeMillis, score = null, androidAic = androidAic)
             (context.applicationContext as? android.app.Application)?.let(events::observeActivityLifecycle)
             events.monitor()
             saved
         } == true
         if (!recorded) PotchDebugLog(context).log("PotchAlarm", "event=alarm_rung_without_session type=$alarmType", timestamp = actualRingTimeMillis)
 
-        // 2) 알람 채널 생성
+    }
+
+    private fun notifyUser(context: Context, booking: AlarmReservation, logSessionId: String?) {
+        val alarmId = booking.id
         createAlarmChannel(context)
 
         // 3) 전체화면으로 띄울 Activity 인텐트
         val fullScreenIntent = Intent(context, AlarmRingActivity::class.java).apply {
             putExtra("alarmId", alarmId)
+            putExtra(AlarmScheduler.EXTRA_RESERVATION, booking.token)
+            data = Uri.parse("sleeptandard://ring/${booking.token}")
             putExtra("logSessionId", logSessionId)
             // putExtra("label", label)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
@@ -195,7 +260,7 @@ class AlarmReceiver : BroadcastReceiver() {
 
             // ✅ 알림음 무음 및 기본 설정(소리) 제거
             .setSound(null)
-            .setDefaults(NotificationCompat.DEFAULT_VIBRATE) // 진동만 기본값 사용 혹은 0으로 설정
+            .setDefaults(0)
 
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setContentIntent(contentPendingIntent)
@@ -226,9 +291,7 @@ class AlarmReceiver : BroadcastReceiver() {
                 // ✅ 알림음 무음 처리
                 setSound(null, null)
 
-                // ✅ 채널 자체에 진동 활성화 및 패턴 설정
-                enableVibration(true)
-                vibrationPattern = longArrayOf(0, 600, 400)
+                enableVibration(false)
 
                 // ✅ 방해 금지 모드 우회 설정
                 setBypassDnd(true)

@@ -36,22 +36,29 @@ internal class PotchSessionEvents(context: Context, private val publish: ((name:
         if (session.usesBundle) PotchDebugLog(app).associateSession(session.id)
     }
 
-    fun ring(sessionId: String, early: Boolean, at: Long, score: Double?): Boolean = synchronized(lock) {
+    fun ring(
+        sessionId: String, early: Boolean, at: Long, score: Double?, androidAic: Boolean = false
+    ): Boolean = synchronized(lock) {
         val session = store.load().find { it.id == sessionId } ?: return false
         if (prefs.contains("ring:$sessionId")) return true
         val code = if (early) "SMART_WAKE_TRIGGERED" else "DEADLINE_ALARM_TRIGGERED"
-        val effectiveScore = score ?: latest?.takeIf { it.sessionId == sessionId && (at - it.at) in 0L..3_000L }?.score
+        // The legacy score and threshold columns have no v1.0 equivalent.
+        val effectiveScore = if (androidAic) null else {
+            score ?: latest?.takeIf { it.sessionId == sessionId && (at - it.at) in 0L..3_000L }?.score
+        }
         val aic = decimal(effectiveScore, 2).ifEmpty { "none" }
         val kind = if (early) "Threshold" else "DeadlineFallback"
         val earlySeconds = decimal((session.targetTimeMillis - at).coerceAtLeast(0) / 1000.0, 1)
         val linked = if (PotchServiceStateHolder.bleState.value.isConnected) 1 else 0
-        val detail = if (early) {
-            "kind=$kind;early_s=$earlySeconds;aic=$aic;theta=${decimal(AlarmScheduler.POTCH_SCORE_THRESHOLD, 2)};stage=none;source=pre_aic_engine"
+        val detail = if (androidAic) {
+            "kind=$kind;early_s=$earlySeconds;stage=none;ble=$linked;source=${PotchSessionBundles.ANDROID_AIC_MODEL}"
+        } else if (early) {
+            "kind=$kind;early_s=$earlySeconds;aic=$aic;theta=${decimal(LEGACY_PRE_AIC_THRESHOLD, 2)};stage=none;source=pre_aic_engine"
         } else {
             "early_s=0.0;aic=$aic;stage=none;ble=$linked;source=android_scheduler"
         }
-        if (!record(session, code, detail, at, effectiveScore)) return false
-        if (session.usesBundle) PotchSessionBundles.outcome(app, session.id) {
+        if (!record(session, code, detail, at, effectiveScore, androidAic = androidAic)) return false
+        if (session.usesBundle) PotchSessionBundles.outcome(app, session.id, androidAic = androidAic) {
             it.put("trigger_code", code).put("trigger_kind", kind).put("trigger_ts_ms", at)
         }
         prefs.edit().putLong("ring:$sessionId", at)
@@ -130,7 +137,7 @@ internal class PotchSessionEvents(context: Context, private val publish: ((name:
             val remaining = (session.targetTimeMillis - at) / 1000.0
             val stream = latest?.takeIf { it.sessionId == session.id && it.frame != null && (at - it.at) in 0L..3_000L }
             val detail = "remaining_s=${decimal(remaining, 0)}" + if (stream == null) ";note=no_aic_stream"
-                else ";u=0.000;theta=${decimal(AlarmScheduler.POTCH_SCORE_THRESHOLD, 1)}"
+                else ";u=0.000"
             if (record(session, "WINDOW_OPENED", detail, at)) {
                 prefs.edit().putLong("window:${session.id}", session.revision).apply()
             }
@@ -285,7 +292,7 @@ internal class PotchSessionEvents(context: Context, private val publish: ((name:
     private fun record(
         session: AlarmLogSession, code: String, detail: String, at: Long = System.currentTimeMillis(),
         score: Double? = null, connected: Boolean = PotchServiceStateHolder.bleState.value.isConnected,
-        allowFinished: Boolean = false, leadOff: Boolean? = null
+        allowFinished: Boolean = false, leadOff: Boolean? = null, androidAic: Boolean = false
     ): Boolean = synchronized(lock) {
         runCatching {
             val id = session.id
@@ -295,7 +302,7 @@ internal class PotchSessionEvents(context: Context, private val publish: ((name:
                     start = { ts, zone ->
                         row(session, "SESSION_START", "mode=alarm;hw=none;paired_bin=none", ts, null, connected, zone = zone)
                     },
-                    row = { ts, zone -> row(session, code, detail, ts, score, connected, leadOff, zone) })
+                    row = { ts, zone -> row(session, code, detail, ts, score, connected, leadOff, zone, androidAic) })
             }
             var file = file(session)
             if (file == null) {
@@ -322,7 +329,8 @@ internal class PotchSessionEvents(context: Context, private val publish: ((name:
                 append(file, row(session, "SESSION_RECOVERED", "note=recovered_on_launch", at, null, connected), sync = true)
                 check(prefs.edit().putString("owner:$id", owner).commit())
             }
-            append(file, row(session, code, detail, at, score, connected, leadOff), sync = code != "SNAPSHOT")
+            append(file, row(session, code, detail, at, score, connected, leadOff, androidAic = androidAic),
+                sync = code != "SNAPSHOT")
             true
         }.getOrElse { error ->
             Log.w(TAG, "Could not log $code for ${session.id}", error)
@@ -332,7 +340,8 @@ internal class PotchSessionEvents(context: Context, private val publish: ((name:
 
     private fun row(
         session: AlarmLogSession, code: String, detail: String, at: Long, triggerScore: Double?,
-        connected: Boolean, leadOff: Boolean? = null, zone: ZoneId = ZoneId.systemDefault()
+        connected: Boolean, leadOff: Boolean? = null, zone: ZoneId = ZoneId.systemDefault(),
+        androidAic: Boolean = false
     ): String {
         val ble = PotchServiceStateHolder.bleState.value
         val processor = PotchServiceStateHolder.processorState.value
@@ -341,7 +350,8 @@ internal class PotchSessionEvents(context: Context, private val publish: ((name:
                 it.sessionId == session.id && (at - it.at) in 0L..3_000L
         }
         val frame = measurement?.frame
-        val score = triggerScore ?: measurement?.score
+        val legacyValues = !androidAic && code != "WINDOW_OPENED"
+        val score = if (legacyValues) triggerScore ?: measurement?.score else null
         val start = session.targetTimeMillis - AlarmScheduler.MONITORING_WINDOW_MILLIS
         val windowRevision = prefs.getLong("window:${session.id}", -1L)
         val windowRecorded = code in setOf("WINDOW_OPENED", "SMART_WAKE_TRIGGERED", "DEADLINE_ALARM_TRIGGERED") ||
@@ -354,13 +364,15 @@ internal class PotchSessionEvents(context: Context, private val publish: ((name:
                 ((at - start).toDouble() / AlarmScheduler.MONITORING_WINDOW_MILLIS).coerceIn(0.0, 1.0)
             else -> null
         }
-        val threshold = AlarmScheduler.POTCH_SCORE_THRESHOLD.takeIf {
-            if (session.usesBundle) progress != null
+        val threshold = LEGACY_PRE_AIC_THRESHOLD.takeIf {
+            if (!legacyValues) false
+            else if (session.usesBundle) progress != null
             else at in start until session.targetTimeMillis && (session.phase == AlarmLogPhase.SCHEDULED || code == "SMART_WAKE_TRIGGERED")
         }
         return listOf(
             at.toString(), time(at, localTime, zone), decimal((at - session.startedAtMillis).coerceAtLeast(0) / 1000.0, 3),
-            if (code == "SNAPSHOT") "SNAPSHOT" else "EVENT", code, "android_pre_aic",
+            if (code == "SNAPSHOT") "SNAPSHOT" else "EVENT", code,
+            if (androidAic) PotchSessionBundles.ANDROID_AIC_MODEL else PotchSessionBundles.MODEL,
             decimal(score, 2), decimal(threshold, 2),
             "", "", "", "", "", "", "", "",
             decimal(frame?.hr30s, 2), decimal(frame?.respRr60s, 2),
@@ -398,6 +410,7 @@ internal class PotchSessionEvents(context: Context, private val publish: ((name:
     private companion object {
         data class SessionMeasurement(val sessionId: String, val at: Long, val frame: V640DpFrame?, val score: Double, val imuSampleCount: Int)
         const val TAG = "PotchSessionEvents"
+        private const val LEGACY_PRE_AIC_THRESHOLD = 80.0
         const val HEADER = "timestamp_ms,time_iso,elapsed_s,record_type,event_code,model_id,aic_score,threshold_theta," +
             "sleep_stage,p_deep_n3,p_rem,p_light,p_arousal,is_deep_veto,deep_depth,concordance,hr_bpm,resp_rr," +
             "imu_act_10s_mg,sqi_ecg,sqi_ppg,ble_connected,lead_off,alarm_target_iso,window_progress_u,detail\r\n"

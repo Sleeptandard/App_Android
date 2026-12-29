@@ -1,5 +1,6 @@
 package com.leejang.sleeptandard.Potch
 
+import com.leejang.sleeptandard.Potch.aic.LiveAicState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
@@ -19,6 +20,13 @@ object PotchServiceStateHolder {
 
     internal fun setLinkSignalVisible(visible: Boolean) {
         _linkSignalVisible.value = visible
+    }
+
+    private val _androidAic = MutableStateFlow(LiveAicState())
+    internal val androidAic: StateFlow<LiveAicState> = _androidAic
+
+    internal fun updateAndroidAic(state: LiveAicState) {
+        _androidAic.value = state
     }
 
     private val _processorState = MutableStateFlow(DataProcessorState())
@@ -62,6 +70,7 @@ object PotchServiceStateHolder {
     }
 
     fun reset() {
+        _androidAic.value = LiveAicState()
         _bleState.value = PotchBleState()
         _processorState.value = DataProcessorState()
         _sleepStage.value = SleepStagePotch.UNKNOWN

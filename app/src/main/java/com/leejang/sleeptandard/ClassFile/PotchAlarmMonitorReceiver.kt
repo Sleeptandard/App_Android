@@ -7,6 +7,7 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 import com.leejang.sleeptandard.Potch.PotchBleForegroundService
 import com.leejang.sleeptandard.Prefs.AlarmPreferences
+import com.leejang.sleeptandard.Potch.aic.AicLogFiles
 
 /** Starts Potch monitoring when the smart-alarm wake window opens. */
 class PotchAlarmMonitorReceiver : BroadcastReceiver() {
@@ -15,29 +16,22 @@ class PotchAlarmMonitorReceiver : BroadcastReceiver() {
         val targetTimeMillis =
             intent.getLongExtra(AlarmScheduler.EXTRA_TARGET_TIME_MILLIS, 0L)
 
-        val preferences = AlarmPreferences(context)
-        Log.i(
-            "WTF",
-            "PotchAlarmMonitorReceiver.onReceive: alarmId=$alarmId, " +
-                "targetTimeMillis=$targetTimeMillis, hasAlarm=${preferences.isAlarmSet()}, " +
-                "savedTarget=${preferences.getScheduledTriggerTimeMillis()}"
-        )
-        if (
-            !preferences.isAlarmSet() ||
-            targetTimeMillis <= 0L ||
-            preferences.getScheduledTriggerTimeMillis() != targetTimeMillis
-        ) {
-            Log.w("WTF", "Potch 모니터링 시작 요청 무시: 예약 상태 불일치")
-            return
-        }
-
-        startMonitoring(context, alarmId, targetTimeMillis)
+        val booking = AlarmPreferences(context).scheduled() ?: return
+        if (!booking.matches(alarmId, targetTimeMillis, intent.getStringExtra(AlarmScheduler.EXTRA_RESERVATION))) return
+        runCatching { startMonitoring(context, booking) }
+            .onFailure {
+                AicLogFiles.record(context, booking, "MONITOR_FAILED")
+                Log.w("PotchMonitor", "Monitoring unavailable, keeping exact alarm", it)
+            }
     }
 
     companion object {
-        fun startMonitoring(context: Context, alarmId: Int, targetTimeMillis: Long) {
+        internal fun startMonitoring(context: Context, booking: AlarmReservation) {
+            val alarmId = booking.id
+            val targetTimeMillis = booking.target
             val serviceIntent = Intent(context, PotchBleForegroundService::class.java).apply {
                 action = PotchBleForegroundService.ACTION_START_ALARM_MONITORING
+                putExtra(AlarmScheduler.EXTRA_RESERVATION, booking.token)
                 putExtra(AlarmScheduler.EXTRA_ALARM_ID, alarmId)
                 putExtra(AlarmScheduler.EXTRA_TARGET_TIME_MILLIS, targetTimeMillis)
             }
